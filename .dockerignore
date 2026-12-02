@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+.gitignore
+.superpowers/
+tests/
+audio/*.mp3
+*.log
+README.md
+AGENTS.md
+docs/
+android/
+ios/

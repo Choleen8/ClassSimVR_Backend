@@ -2,6 +2,10 @@
 
 ClassSim VR provides a PostgreSQL-backed model layer and a token-bounded learner-behavior service for the VR teaching simulation.
 
+## Docker Compose deployment
+
+For a production-style self-hosted deployment with FastAPI and PostgreSQL, see [`docs/deployment/DOCKER_COMPOSE_PRODUCTION.md`](docs/deployment/DOCKER_COMPOSE_PRODUCTION.md). Copy `.env.example` to `.env`, set the required secrets, and run `docker compose up -d --build`.
+
 ## Run the behavior API
 
 Live student responses and classroom volunteer decisions use the OpenAI API. Set your API key privately in the backend `.env` file and select the model there:

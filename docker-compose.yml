@@ -1,0 +1,56 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-classsimvr}
+      POSTGRES_USER: ${POSTGRES_USER:-classsimvr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-classsimvr}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-classsimvr}
+      APP_ENV: ${APP_ENV:-production}
+      APP_COOKIE_SECURE: ${APP_COOKIE_SECURE:-true}
+      APP_SESSION_SECRET: ${APP_SESSION_SECRET:?Set APP_SESSION_SECRET in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BEHAVIOR_MODEL: ${OPENAI_BEHAVIOR_MODEL:-}
+      OPENAI_BEHAVIOR_MAX_INPUT_TOKENS: ${OPENAI_BEHAVIOR_MAX_INPUT_TOKENS:-1200}
+      OPENAI_BEHAVIOR_MAX_OUTPUT_TOKENS: ${OPENAI_BEHAVIOR_MAX_OUTPUT_TOKENS:-180}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-auto}
+      MICROPHONE_VAD_PROVIDER: ${MICROPHONE_VAD_PROVIDER:-silero}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "/app/docker/healthcheck.py"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    volumes:
+      - audio_data:/app/audio
+
+volumes:
+  postgres_data:
+  audio_data:
