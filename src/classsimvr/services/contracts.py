@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 
 from .session_contracts import ClassroomContext
@@ -13,6 +13,9 @@ class TokenUsage(BaseModel):
 
 
 class BehaviorRequest(BaseModel):
+    # Microphone routing metadata. Keep the original transcript and HTTP schema intact.
+    _address_aliases: tuple[str, ...] | None = PrivateAttr(default=None)
+    _previous_question: str = PrivateAttr(default="")
     session_id: str = Field(min_length=1, max_length=128)
     persona_id: str = Field(min_length=1, max_length=128)
     persona_name: str = Field(min_length=1, max_length=120)

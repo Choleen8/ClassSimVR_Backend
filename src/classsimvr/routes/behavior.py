@@ -165,9 +165,12 @@ def create_versioned_behavior_turn(
     )
     session = assignment.session
     context = None
-    if session.subject and session.grade in ELEMENTARY_GRADES:
+    if session.subject:
         try:
-            context = ClassroomContext.from_selection(session.grade, session.subject, session.session_mode)
+            context = ClassroomContext.from_selection(
+                session.grade, session.subject, session.session_mode,
+                session.education_level, session.strand,
+            )
         except ValueError as error:
             raise HTTPException(status_code=409, detail="classroom session has no valid subject context") from error
     request = BehaviorRequest(

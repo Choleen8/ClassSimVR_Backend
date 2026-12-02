@@ -124,10 +124,13 @@ class TokenBudget:
             "confidence": confidence,
             "willingness": willingness,
         }
-        # An omitted selection is explicit; never let the model infer College.
-        fixed["grade_level"] = grade_level or "UNSELECTED"
         if classroom_context:
+            # Classroom context already includes the authoritative grade; don't duplicate it and
+            # consume prompt budget that should preserve each student's full personality profile.
             fixed["classroom_session"] = classroom_context
+        else:
+            # An omitted selection is explicit; never let the model infer College.
+            fixed["grade_level"] = grade_level or "UNSELECTED"
         if academic_difficulty:
             fixed["academic_difficulty"] = academic_difficulty
         if academic_behavior:

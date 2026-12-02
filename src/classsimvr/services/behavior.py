@@ -18,7 +18,7 @@ from .academic_ability import AcademicAbilityController, SelectedBehavior
 from .openai_client import create_openai_client
 from .token_budget import TokenBudget
 from .token_budget import estimate_tokens
-from .student_registry import normalize_grade_level
+from .student_registry import DEFAULT_STUDENT_PROFILES, normalize_grade_level
 from .session_contracts import ClassroomContext
 from hashlib import sha256
 
@@ -28,7 +28,7 @@ BEHAVIOR_INSTRUCTIONS = """You are a virtual learner in a Philippine classroom s
 Respond only with a JSON object containing exactly these fields:
 persona_id, dialogue, emotion, action, speak.
 Stay in character, answer the trainee's latest input, and keep dialogue under 40 words.
-Use the requested language when possible. Do not include markdown or extra commentary.
+Use the requested English, Filipino or Taglish. Answer the supplied classroom question or ask which one is meant.
 The action must be exactly one of: NONE, STAND, SIT, TALK, STOP_TALKING, RAISE_HAND, LOWER_HAND, THINKING, IDK.
 Only use THINKING or IDK when that student's supported_actions includes the action. THINKING is a silent
 preparation state before an attempted spoken answer; IDK is a respectful spoken admission of uncertainty.
@@ -43,8 +43,8 @@ uncertainty for advanced topics.
 If academic_behavior is IDK, do not answer the academic question; give a brief respectful uncertainty
 response. If it is THINKING, give a concise answer or partial answer suitable for that state.
 Use STAND or SIT when the trainee gives a direct posture command.
-Use NONE for a question-only answer; the separate speak field controls the talking animation. Use TALK only when the learner's explicit behavior requires the TALK action. Use RAISE_HAND only when the learner volunteers to answer.
-Set speak to true whenever the student's dialogue should be spoken aloud with the talking animation, including answers, introductions, clarification requests, and answers after a posture command such as "please stand and explain...".
+Use NONE and speak=true for question-only answers. The router handles hands.
+Set speak=true for answers, introductions, clarifications and combined posture-and-answer requests.
 When the teacher directly addresses the student with a physical command, acknowledge it naturally in the same spoken response while performing the action.
 Set speak to false only when no spoken reply is needed.
 Never return an empty dialogue when the trainee asks a conversational question or requests an introduction; provide a brief natural response instead.
@@ -76,7 +76,8 @@ BEHAVIOR_RESPONSE_SCHEMA = {
 }
 
 CLASSROOM_SCOPE_INSTRUCTIONS = """
-Use classroom_session for the active grade, subject, and mode. Classify the teacher's latest
+Use classroom_session for the active education level, grade, subject, strand, and mode. Keep academic answers
+within that curriculum and politely redirect clearly unrelated academic questions. Classify the teacher's latest
 request in subject_relation: RELATED for academic content supporting the lesson (including
 cross-disciplinary examples), UNRELATED only for clearly off-subject academics, OTHER for
 greetings, classroom directions, recall, clarification, or ambiguous requests.
@@ -129,9 +130,15 @@ def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int
 class TeacherIntent:
     action: str
     speak: bool
+    answer_previous: bool = False
 
 
 _COMMAND_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("STOP_TALKING", ("stop talking", "stop speaking", "stop ka muna",
+                      "tumigil ka muna sa pagsasalita", "tumigil sa pagsasalita")),
+    ("RAISE_HAND", ("raise your hand", "raise hand", "put your hand up", "taas kamay",
+                    "taas ang kamay", "itaas ang kamay", "itaas mo ang kamay",
+                    "itaas ang iyong kamay", "magtaas ka ng kamay", "magtaas ng kamay")),
     ("LOWER_HAND", (
         "lower your hand", "lower hand", "put your hand down", "hands down",
         "ibaba ang kamay", "ibaba mo ang kamay", "ibaba ang iyong kamay",
@@ -139,11 +146,11 @@ _COMMAND_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("STAND", (
         "stand up", "please stand", "get up", "stand", "tumayo", "tayo",
-        "mag stand", "paki tayo", "paki tumayo", "makatayo",
+        "mag stand", "mag stand up", "paki tayo", "paki tumayo", "pakitayo", "pakitumayo", "makatayo",
     )),
     ("SIT", (
         "sit down", "please sit", "take a seat", "have a seat", "sit", "umupo",
-        "upo", "maupo", "mag sit", "paki upo", "makaupo",
+        "upo", "maupo", "mag sit", "paki upo", "paki umupo", "pakiumupo", "pakiupo", "makaupo",
     )),
 )
 
@@ -167,6 +174,8 @@ _QUESTION_PATTERNS = (
     r"\bbakit\b",
     r"\bpaano\b",
     r"\bsino\b",
+    r"\b(?:saan|kailan|alin|ilan|magkano|ipaliwanag|ilarawan|ihambing|tukuyin|isaad|sagutin|sumagot|mag answer)\b",
+    r"\banswer (?:the|this|that|in)\b",
     r"\b(is|are|does|do|can|will|should)\b",
 )
 
@@ -230,20 +239,37 @@ def _grade_limited_reply(request: BehaviorRequest) -> BehaviorResponse:
     )
 
 
-def classify_teacher_input(trainee_input: str) -> TeacherIntent:
+_DEFAULT_ADDRESSES = tuple(alias for student in DEFAULT_STUDENT_PROFILES for alias in student.normalized_aliases())
+_GROUP_ADDRESSES = ("everyone", "all students", "buong klase", "classroom", "lahat")
+_POLITE_PREFIX = r"(?:(?:please|kindly|can you|could you|would you|pwede bang|puwede bang|pwede ka nang|puwede ka nang) )*"
+_PARTICLES = r"(?: (?:ka|kayo|kayong|mo|muna|nga|na|po|please))*"
+_ANSWER_PREVIOUS = re.compile(
+    r"(?:please )?(?:answer(?: the question| this| that)?|explain (?:this|it)|sagutin mo (?:ang tanong|ito)|"
+    r"ikaw (?:na )?ang (?:sumagot|mag answer)|sumagot ka)"
+    r"(?: (?:(?:sumagot ka|answer|explain it) )?(?:in|sa) (?:english|tagalog|filipino|taglish))?"
+)
+
+
+def command_body(utterance: str, aliases: tuple[str, ...]) -> str:
+    text = _normalize_teacher_text(utterance)
+    for alias in sorted((*aliases, *_GROUP_ADDRESSES), key=len, reverse=True):
+        if text.startswith(alias + " "):
+            return text[len(alias) + 1:]
+        if text.endswith(" " + alias):
+            return text[:-(len(alias) + 1)]
+    return text
+
+
+def classify_teacher_input(trainee_input: str, aliases: tuple[str, ...] | None = None) -> TeacherIntent:
     """Classify animation intent without relying on punctuation from speech-to-text."""
-    text = _normalize_teacher_text(trainee_input)
-    matched_actions = [
-        candidate
-        for candidate, phrases in _COMMAND_PATTERNS
-        if any(re.search(rf"\b{re.escape(phrase)}\b", text) for phrase in phrases)
-    ]
-    action = matched_actions[0] if len(set(matched_actions)) == 1 else "NONE"
-    if action != "NONE" and re.search(
-        r"\b(?:don't|don t|do not|dont|huwag|wag|maybe|perhaps|parang|siguro|baka)\b",
-        text,
-    ):
-        action = "NONE"
+    text = command_body(trainee_input, _DEFAULT_ADDRESSES if aliases is None else aliases)
+    action = "NONE"
+    for candidate, pattern in _DIRECT_COMMANDS:
+        match = pattern.fullmatch(text)
+        if match:
+            action = candidate
+            text = match.group("question") or ""
+            break
 
     # A question mark alone does not mean the student should speak. In
     # natural classroom speech, "Pwede bang tumayo ka, Maria?" and
@@ -261,7 +287,16 @@ def classify_teacher_input(trainee_input: str) -> TeacherIntent:
     asks_for_answer = asks_for_answer or any(
         re.search(pattern, text) for pattern in _CONVERSATIONAL_PATTERNS
     )
-    return TeacherIntent(action=action, speak=asks_for_answer)
+    return TeacherIntent(action=action, speak=asks_for_answer, answer_previous=bool(_ANSWER_PREVIOUS.fullmatch(text)))
+
+
+# Consume the complete directive. Only a spoken question/explanation can follow
+# the command, so a quoted verb, negation, or another posture cannot start it.
+_SPOKEN_TAIL = r"(?:(?: and | at | )(?P<question>(?:what|why|how|is|are|tell me|explain|describe|introduce|answer|ano|bakit|paano|ipaliwanag|sagutin)\b.*))?"
+_DIRECT_COMMANDS = tuple(
+    (action, re.compile(_POLITE_PREFIX + "(?:" + "|".join(map(re.escape, phrases)) + ")" + _PARTICLES + _SPOKEN_TAIL))
+    for action, phrases in _COMMAND_PATTERNS
+)
 
 
 def _normalize_teacher_text(value: str) -> str:
@@ -274,22 +309,34 @@ _TAGALOG_WORDS = {
     "ako", "ang", "ano", "bakit", "bang", "ka", "kayo", "kung", "mag", "magpakilala",
     "mo", "na", "nakakaintindi", "paki", "pakilala", "pwede", "puwede", "saan", "sino",
     "ito", "iyon", "tayo", "taas", "tumayo", "umupo", "upo", "iba", "hindi", "salamat",
+    "pakitayo", "pakiumupo", "paano", "ilan", "kailan", "sagutin", "sumagot", "sa", "po",
+    "ipaliwanag", "ihambing", "ilarawan", "muna", "sagot", "tanong",
 }
 _ENGLISH_WORDS = {
     "a", "about", "are", "can", "computer", "could", "down", "explain", "get", "hand", "how",
     "introduce", "is", "please", "sit", "stand", "tell", "the", "up", "what", "who", "why",
+    "answer", "describe", "compare", "raise", "lower", "stop", "calculate", "science", "example",
 }
 
 
 def infer_response_language(trainee_input: str, configured_language: str = "English") -> str:
     """Infer the teacher's language per utterance for multilingual replies."""
-    tokens = set(_normalize_teacher_text(trainee_input).split())
+    text = _normalize_teacher_text(trainee_input)
+    override = re.search(
+        r"\b(?:answer|respond|reply|explain|sumagot|sagutin|ipaliwanag)(?: (?:it|ka|mo|ito|po))* "
+        r"(?:in|sa) (english|tagalog|filipino|taglish)\b", text,
+    )
+    if override:
+        return {"tagalog": "Filipino", "filipino": "Filipino", "english": "English", "taglish": "Taglish"}[override[1]]
+    tokens = set(text.split())
     has_tagalog = bool(tokens & _TAGALOG_WORDS)
     has_english = bool(tokens & _ENGLISH_WORDS)
     if has_tagalog and has_english:
         return "Taglish"
     if has_tagalog:
         return "Filipino"
+    if has_english:
+        return "English"
     return configured_language.strip() or "English"
 
 
@@ -461,7 +508,7 @@ class BehaviorService:
 
     def generate_reply(self, request: BehaviorRequest) -> BehaviorResponse:
         self._last_latency_ms.update(academic_selection=0.0, ai_api=0.0, ai_calls=0, llm_generation=0.0)
-        intent = classify_teacher_input(request.trainee_input)
+        intent = classify_teacher_input(request.trainee_input, request._address_aliases)
         if request.name_only_address:
             self._last_latency_ms["llm_generation"] = 0.0
             language = infer_response_language(request.trainee_input, request.language)
@@ -479,8 +526,9 @@ class BehaviorService:
         classroom = request.classroom_context
         if classroom:
             request = request.model_copy(update={"grade_level": classroom.grade})
+        academic_input = request._previous_question or request.trainee_input
         beyond_grade = (
-            _is_beyond_grade_level(request.trainee_input, request.grade_level)
+            _is_beyond_grade_level(academic_input, request.grade_level)
             and "THINKING" in request.supported_actions
             and "IDK" in request.supported_actions
         )
@@ -488,7 +536,9 @@ class BehaviorService:
             self._last_latency_ms["llm_generation"] = 0.0
             return _grade_limited_reply(request)
         if intent.action != "NONE" and not intent.speak:
-            if request.acknowledgment_required:
+            if intent.action not in request.supported_actions:
+                return BehaviorResponse(persona_id=request.persona_id, emotion="neutral", action="NONE")
+            if request.acknowledgment_required and intent.action not in {"STOP_TALKING", "RAISE_HAND", "LOWER_HAND"}:
                 self._last_latency_ms["llm_generation"] = 0.0
                 language = infer_response_language(request.trainee_input, request.language)
                 return BehaviorResponse(
@@ -519,7 +569,7 @@ class BehaviorService:
         ):
             academic_started = time.perf_counter()
             academic_decision = self.academic_controller.select_behavior(
-                request.trainee_input,
+                academic_input,
                 session_id=request.session_id,
                 persona_id=request.persona_id,
                 knowledge_level=request.knowledge_level,
@@ -785,6 +835,7 @@ class BehaviorService:
         self, request: BehaviorRequest, error: Exception | None
     ) -> BehaviorResponse:
         del error  # The response is intentionally safe and does not expose provider details.
+        intent = classify_teacher_input(request.trainee_input, request._address_aliases)
         language = infer_response_language(request.trainee_input, request.language)
         if language == "Filipino":
             default_dialogue = "Pasensya na po, hindi ko naintindihan. Maaari mo bang ulitin?"
@@ -795,19 +846,9 @@ class BehaviorService:
         return BehaviorResponse(
             persona_id=request.persona_id,
             dialogue=(self.fallback_responses.get(request.persona_id, default_dialogue)
-                      if classify_teacher_input(request.trainee_input).speak else ""),
+                      if intent.speak else ""),
             emotion="neutral",
-            action=self._fallback_action(request.trainee_input),
-            speak=classify_teacher_input(request.trainee_input).speak,
+            action=intent.action,
+            speak=intent.speak,
             fallback=True,
         )
-
-    @staticmethod
-    def _fallback_action(trainee_input: str) -> str:
-        text = trainee_input.casefold()
-        intent = classify_teacher_input(text)
-        if intent.action != "NONE":
-            return intent.action
-        if "stop" in text and "talk" in text:
-            return "STOP_TALKING"
-        return "NONE"

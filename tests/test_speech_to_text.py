@@ -276,6 +276,27 @@ def test_initial_prompt_contains_all_registered_student_names():
     for name in ("Maria Sandoval", "Robert Eco", "Ethan Luna", "Andrea Guinto", "Judy Castillo", "Dave Santos", "Juan Cruz"):
         assert name in prompt
     assert "First-name calls include Maria, Robert, Ethan, Andrea, Judy, Francis, Dave, Juan." in prompt
+    assert "pakitayo" in prompt
+
+
+@pytest.mark.parametrize(("retry", "silence", "expected"), [
+    ("Ethan, tumayo ka.", 0.02, "Ethan, tumayo ka."),
+    ("Maria, tumayo ka.", 0.02, "Ethan berdiri"),
+    ("Tumayo ka.", 0.02, "Ethan berdiri"),
+    ("Ethan, tumayo ka.", 0.9, "Ethan berdiri"),
+])
+def test_malay_retry_preserves_addressee_and_rejects_probable_silence(monkeypatch, retry, silence, expected):
+    calls = []
+    class Decoder:
+        def transcribe(self, audio, **kwargs):
+            language = kwargs["language"]
+            calls.append(language)
+            segment = SimpleNamespace(text=retry if language else "Ethan berdiri", no_speech_prob=silence)
+            return iter([segment]), SimpleNamespace(language=language or "ms")
+    service = SpeechToTextService()
+    monkeypatch.setattr(service, "_get_model", lambda: Decoder())
+    assert service.transcribe(bytes(64000)) == expected
+    assert calls == [None, "tl"]
 
 
 def test_short_arabic_script_name_retries_with_tagalog_hint(monkeypatch):

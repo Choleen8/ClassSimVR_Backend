@@ -7,23 +7,9 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from .persona_contracts import AssignedPersonaResponse
+from .curriculum import ELEMENTARY_SUBJECTS, LEVEL_NAMES, resolve_selection
 
 
-# IDs and grade ranges match Unreal's ElementaryCurriculum catalog.
-ELEMENTARY_SUBJECTS = {
-    "Language": (1, 1, "Language"),
-    "ReadingAndLiteracy": (1, 1, "Reading and Literacy"),
-    "English": (2, 6, "English"),
-    "Filipino": (2, 6, "Filipino"),
-    "Mathematics": (1, 6, "Mathematics"),
-    "Science": (3, 6, "Science"),
-    "Makabansa": (1, 3, "Makabansa"),
-    "AralingPanlipunan": (4, 6, "Araling Panlipunan"),
-    "GMRC": (1, 6, "Good Manners and Right Conduct"),
-    "EPP": (4, 6, "Edukasyong Pantahanan at Pangkabuhayan"),
-    "MusicAndArts": (4, 6, "Music and Arts"),
-    "PhysicalEducationAndHealth": (4, 6, "Physical Education and Health"),
-}
 ELEMENTARY_GRADES = {f"Grade {n}": n for n in range(1, 7)}
 
 
@@ -32,34 +18,41 @@ class ClassroomContext:
     grade: str
     subject: str
     session_mode: Literal["practice", "assessment"]
+    education_level: str = "elementary"
+    strand: str | None = None
 
     @classmethod
-    def from_selection(cls, grade: str | None, subject: str | None, mode: str) -> "ClassroomContext":
-        number = ELEMENTARY_GRADES.get(grade)
-        details = ELEMENTARY_SUBJECTS.get(subject)
-        if not number or not details or not details[0] <= number <= details[1]:
-            raise ValueError("subject is not available for the selected elementary grade")
+    def from_selection(
+        cls, grade: str | None, subject: str | None, mode: str,
+        education_level: str | None = None, strand: str | None = None,
+    ) -> "ClassroomContext":
+        level, subject_label, canonical_strand, canonical_grade = resolve_selection(
+            grade, education_level, subject, strand
+        )
         if mode not in ("practice", "assessment"):
             raise ValueError("invalid classroom session mode")
-        return cls(grade, subject, mode)
+        return cls(canonical_grade, subject_label, mode, level, canonical_strand)
 
     @property
     def subject_label(self) -> str:
-        return ELEMENTARY_SUBJECTS[self.subject][2]
+        return self.subject
+
+    @property
+    def education_level_label(self) -> str:
+        return LEVEL_NAMES[self.education_level]
 
     def prompt_context(self) -> dict[str, str]:
-        return {"grade": self.grade, "subject": self.subject_label, "session_mode": self.session_mode}
+        return {
+            "grade": self.grade,
+            "education_level": self.education_level_label,
+            "subject": self.subject_label,
+            "strand": self.strand,
+            "session_mode": self.session_mode,
+        }
 
 
 MIN_CLASS_SIZE = 15
 MAX_CLASS_SIZE = 30
-
-SUBJECTS_BY_GRADE: dict[str, tuple[str, ...]] = {
-    "Elementary": ("English", "Mathematics", "Science", "Araling Panlipunan"),
-    "High School": ("English", "Mathematics", "Science", "Filipino"),
-    "Senior High": ("English", "General Mathematics", "Earth and Life Science", "Practical Research"),
-    "College": ("Communication", "Education", "Information Technology", "Research Methods"),
-}
 
 TOPICS_BY_SUBJECT: dict[str, tuple[str, ...]] = {
     "English": ("Reading comprehension", "Parts of speech", "Oral communication", "Writing a clear paragraph"),
@@ -70,10 +63,6 @@ TOPICS_BY_SUBJECT: dict[str, tuple[str, ...]] = {
     "General Mathematics": ("Functions", "Financial mathematics", "Statistics", "Logic and reasoning"),
     "Earth and Life Science": ("Earth systems", "Biodiversity", "Climate and weather", "Life processes"),
     "Practical Research": ("Research problem", "Literature review", "Research design", "Data interpretation"),
-    "Communication": ("Interpersonal communication", "Public speaking", "Media literacy", "Professional writing"),
-    "Education": ("Lesson planning", "Learner-centered teaching", "Classroom management", "Assessment strategies"),
-    "Information Technology": ("Programming fundamentals", "Data and information", "Web technologies", "Cybersecurity basics"),
-    "Research Methods": ("Research questions", "Qualitative methods", "Quantitative methods", "Research ethics"),
 }
 
 
@@ -85,7 +74,9 @@ class StudentGenerationRequest(BaseModel):
 class SessionCreate(BaseModel):
     trainee_id: int = Field(gt=0)
     grade: str | None = Field(default=None, max_length=50)
+    education_level: Literal["elementary", "junior_high", "senior_high"] | None = None
     subject: str | None = Field(default=None, max_length=100)
+    strand: Literal["GAS", "ABM", "HUMSS"] | None = None
     topic: str | None = Field(default=None, max_length=200)
     session_mode: Literal["practice", "assessment"] = "practice"
     competency: str | None = Field(default=None, max_length=4_000)
@@ -98,8 +89,12 @@ class SessionCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_teaching_setup(self) -> "SessionCreate":
-        if self.start_immediately or (self.subject and self.grade in ELEMENTARY_GRADES):
-            ClassroomContext.from_selection(self.grade, self.subject, self.session_mode)
+        if self.start_immediately or self.subject or self.education_level or self.strand:
+            context = ClassroomContext.from_selection(
+                self.grade, self.subject, self.session_mode, self.education_level, self.strand
+            )
+            self.education_level = context.education_level
+            self.strand = context.strand
             if self.topic and self.topic not in TOPICS_BY_SUBJECT.get(self.subject, ()):
                 raise ValueError("topic is not available for the selected subject")
             return self
@@ -111,13 +106,6 @@ class SessionCreate(BaseModel):
         if not self.subject:
             return self
 
-        allowed_subjects = SUBJECTS_BY_GRADE.get(self.grade or "")
-        if allowed_subjects is None:
-            raise ValueError("grade must be Elementary, High School, Senior High, or College")
-        if self.subject not in allowed_subjects:
-            raise ValueError("subject is not available for the selected grade level")
-        if self.topic and self.topic not in TOPICS_BY_SUBJECT.get(self.subject, ()):
-            raise ValueError("topic is not available for the selected subject")
         return self
 
 
@@ -125,7 +113,9 @@ class SessionResponse(BaseModel):
     session_id: int
     trainee_id: int
     grade: str | None
+    education_level: str | None = None
     subject: str | None
+    strand: str | None = None
     topic: str | None
     session_mode: Literal["practice", "assessment"]
     competency: str | None
@@ -141,7 +131,9 @@ class TraineeHistoryResponse(BaseModel):
     session_id: int
     trainee_id: int
     grade: str | None
+    education_level: str | None = None
     subject: str | None
+    strand: str | None = None
     topic: str | None
     session_mode: Literal["practice", "assessment"]
     competency: str | None

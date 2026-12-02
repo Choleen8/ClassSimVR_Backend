@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from threading import RLock
 from hashlib import sha256
 import logging
@@ -55,7 +55,10 @@ def _classroom_context(
         if require_running and session.status != "running":
             raise HTTPException(status_code=409, detail="classroom session must be running")
         try:
-            return ClassroomContext.from_selection(session.grade, session.subject, session.session_mode)
+            return ClassroomContext.from_selection(
+                session.grade, session.subject, session.session_mode,
+                session.education_level, session.strand,
+            )
         except ValueError as error:
             raise HTTPException(status_code=409, detail="classroom session has no valid subject context") from error
     except SQLAlchemyError as error:
@@ -120,10 +123,11 @@ class ListeningCoordinator:
         self._last_route_error: str | None = None
         self._last_response_queue_ms: float | None = None
         self._generation = 0
-        self._recent_command_fingerprints: dict[str, float] = {}
-        self._executed_command_ids: set[str] = set()
+        self._recent_command_fingerprints: OrderedDict[str, float] = OrderedDict()
+        self._executed_command_ids: deque[str] = deque(maxlen=100)
         self._last_command_id: str | None = None
         self._assessment_evidence_failures: set[str] = set()
+        self._draining_assessment: str | None = None
         self._duplicate_commands_dropped = 0
         self._stale_commands_dropped = 0
         self.listener = VoiceListeningService(
@@ -133,13 +137,18 @@ class ListeningCoordinator:
 
     def start(
         self, body: MicrophoneStartBody | None = None, *, classroom_context: ClassroomContext | None = None,
+        resolve_classroom=None,
     ) -> dict:
         request = body or MicrophoneStartBody()
         with self._lifecycle_lock:
+            if resolve_classroom is not None:
+                classroom_context = resolve_classroom()
             if self._listening:
                 raise MicrophoneBusyError("microphone listening is already enabled")
             if _is_classroom_session(request.session_id) and classroom_context is None:
                 raise MicrophoneBusyError("classroom session is not initialized")
+            if isinstance(self.listener, VoiceListeningService):
+                self.listener.check_start_available()
             selected_grade_level = self.router.registry.set_selected_grade_level(
                 request.session_id, classroom_context.grade if classroom_context else request.selected_grade_level
             )
@@ -151,6 +160,7 @@ class ListeningCoordinator:
             )
             with self._lock:
                 self._generation += 1
+                self._draining_assessment = None
                 self._context = MicrophoneContextBody.model_validate(request.model_dump())
                 self._classroom_context = classroom_context
                 for response_queue in self._queues.values():
@@ -200,11 +210,15 @@ class ListeningCoordinator:
     def pause(self, session_id: str) -> dict:
         with self._lifecycle_lock:
             self._check_capture_owner(session_id)
+            if self._draining_assessment == session_id:
+                return {"state": "stopping"}
             return self.listener.pause()
 
     def resume(self, session_id: str) -> dict:
         with self._lifecycle_lock:
             self._check_capture_owner(session_id)
+            if self._draining_assessment == session_id:
+                return {"state": "stopping"}
             return self.listener.resume()
 
     def cancel(self, session_id: str = "classroom") -> dict:
@@ -222,6 +236,11 @@ class ListeningCoordinator:
                 return self.listener.cancel()
             finally:
                 self._listening = False
+
+    def cancel_abandoned_capture(self, session_id: str) -> None:
+        with self._lifecycle_lock:
+            if self._context.session_id == session_id:
+                self.cancel(session_id)
 
     def reset_memory(self, session_id: str) -> dict:
         with self._lock:
@@ -298,6 +317,11 @@ class ListeningCoordinator:
                 f"{generation}|{context.session_id}|{' '.join(transcript.casefold().split())}".encode()
             ).hexdigest()
             now = time.monotonic()
+            while self._recent_command_fingerprints:
+                oldest = next(iter(self._recent_command_fingerprints.values()))
+                if now - oldest < 2.0:
+                    break
+                self._recent_command_fingerprints.popitem(last=False)
             previous = self._recent_command_fingerprints.get(fingerprint)
             if previous is not None and now - previous < 2.0:
                 self._duplicate_commands_dropped += 1
@@ -328,6 +352,9 @@ class ListeningCoordinator:
             if not record_microphone_events(context.session_id, first, last, transcript=transcript):
                 with self._lock:
                     self._assessment_evidence_failures.add(context.session_id)
+            with self._lock:
+                if self._draining_assessment == context.session_id or generation != self._generation:
+                    return
         try:
             result = self.router.handle(
                 transcript,
@@ -357,7 +384,7 @@ class ListeningCoordinator:
                 if command_id in self._executed_command_ids:
                     self._duplicate_commands_dropped += 1
                     return
-                self._executed_command_ids.add(command_id)
+                self._executed_command_ids.append(command_id)
                 self._queues[context.session_id].append(item)
                 self._queue_enqueued_at[context.session_id].append((time.perf_counter(), command_id, speech_end_at))
                 self._routes_completed += 1
@@ -404,6 +431,13 @@ class ListeningCoordinator:
             latency[stage] = value
 
     def drain_assessment_evidence(self, session_id: str, cutoff: float) -> bool:
+        with self._lifecycle_lock:
+            with self._lock:
+                if self._context.session_id != session_id:
+                    return session_id not in self._assessment_evidence_failures
+                self._draining_assessment = session_id
+            if self._listening:
+                self.listener.seal_capture()
         deadline = time.perf_counter() + 25.0
         while time.perf_counter() < deadline:
             with self._lock:
@@ -412,7 +446,12 @@ class ListeningCoordinator:
                 if self._context.session_id != session_id:
                     return True
             if not self.listener.has_pending_assessment_audio(cutoff):
-                return True
+                with self._lifecycle_lock:
+                    if self._context.session_id == session_id and self._listening:
+                        self.listener.stop()
+                        self._listening = False
+                with self._lock:
+                    return session_id not in self._assessment_evidence_failures
             time.sleep(0.05)
         return False
 
@@ -435,10 +474,13 @@ def start_microphone(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: DbSession = Depends(get_session),
 ) -> dict:
-    classroom = _classroom_context((body or MicrophoneStartBody()).session_id, credentials, db, require_running=True)
+    session_id = (body or MicrophoneStartBody()).session_id
     try:
         if isinstance(manager, ListeningCoordinator):
-            return manager.start(body, classroom_context=classroom)
+            def resolve_classroom():
+                return _classroom_context(session_id, credentials, db, require_running=True)
+            return manager.start(body, resolve_classroom=resolve_classroom)
+        _classroom_context(session_id, credentials, db, require_running=True)
         return manager.start(body.device_name if body else None)
     except MicrophoneBusyError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

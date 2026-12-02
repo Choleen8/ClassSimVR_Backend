@@ -123,37 +123,39 @@ def test_session_creation_stores_scenario_configuration(client):
     assert response.json()["status"] == "created"
 
 
-def test_session_creation_stores_teaching_setup_configuration(client):
+def test_session_creation_stores_junior_high_teaching_setup(client):
     http, _ = client
 
     response = http.post(
         "/api/v1/sessions",
         json={
             "trainee_id": 1,
-            "grade": "High School",
+            "grade": "Grade 8",
+            "education_level": "junior_high",
             "subject": "Science",
-            "topic": "Ecosystems",
             "session_mode": "assessment",
         },
     )
 
     assert response.status_code == 201
-    assert response.json()["grade"] == "High School"
+    assert response.json()["grade"] == "Grade 8"
+    assert response.json()["education_level"] == "junior_high"
     assert response.json()["subject"] == "Science"
-    assert response.json()["topic"] == "Ecosystems"
+    assert response.json()["strand"] is None
     assert response.json()["session_mode"] == "assessment"
 
 
-def test_session_history_includes_teaching_setup_configuration(client):
+def test_session_history_includes_senior_high_strand(client):
     http, _ = client
 
     created = http.post(
         "/api/v1/sessions",
         json={
             "trainee_id": 1,
-            "grade": "College",
-            "subject": "Education",
-            "topic": "Lesson planning",
+            "grade": "Grade 12",
+            "education_level": "senior_high",
+            "strand": "GAS",
+            "subject": "humanities_1",
             "session_mode": "practice",
         },
     )
@@ -163,19 +165,23 @@ def test_session_history_includes_teaching_setup_configuration(client):
 
     assert history.status_code == 200
     item = next(row for row in history.json() if row["session_id"] == created.json()["session_id"])
-    assert item["subject"] == "Education"
-    assert item["topic"] == "Lesson planning"
+    assert item["grade"] == "Grade 12"
+    assert item["education_level"] == "senior_high"
+    assert item["strand"] == "GAS"
+    assert item["subject"] == "humanities_1"
+    assert item["topic"] is None
     assert item["session_mode"] == "practice"
 
 
-def test_session_creation_rejects_topic_from_another_subject(client):
+def test_session_creation_rejects_invalid_topic_from_another_subject(client):
     http, _ = client
 
     response = http.post(
         "/api/v1/sessions",
         json={
             "trainee_id": 1,
-            "grade": "High School",
+            "grade": "Grade 8",
+            "education_level": "junior_high",
             "subject": "Science",
             "topic": "Linear equations",
         },
@@ -191,10 +197,35 @@ def test_session_creation_rejects_subject_outside_grade_level(client):
         "/api/v1/sessions",
         json={
             "trainee_id": 1,
-            "grade": "Elementary",
-            "subject": "Practical Research",
-            "topic": "Research problem",
+            "grade": "Grade 4",
+            "education_level": "elementary",
+            "subject": "humanities_1",
         },
     )
 
     assert response.status_code == 422
+
+
+def test_session_creation_rejects_college_and_invalid_strand_combinations(client):
+    http, _ = client
+    assert http.post("/api/v1/sessions", json={
+        "trainee_id": 1, "grade": "College", "subject": "Education"
+    }).status_code == 422
+    assert http.post("/api/v1/sessions", json={
+        "trainee_id": 1, "grade": "Grade 11", "education_level": "senior_high",
+        "strand": "STEM", "subject": "humanities_1",
+    }).status_code == 422
+    assert http.post("/api/v1/sessions", json={
+        "trainee_id": 1, "grade": "Grade 11", "education_level": "senior_high",
+        "strand": "HUMSS", "subject": "business_finance",
+    }).status_code == 422
+
+
+def test_session_creation_infers_legacy_elementary_level_and_preserves_selection(client):
+    http, _ = client
+    response = http.post("/api/v1/sessions", json={
+        "trainee_id": 1, "grade": "Grade 4", "subject": "Mathematics"
+    })
+    assert response.status_code == 201
+    assert response.json()["education_level"] == "elementary"
+    assert response.json()["strand"] is None

@@ -30,7 +30,7 @@ def test_unreal_numbered_session_uses_existing_create_contract():
 
 
 @pytest.mark.parametrize(("grade", "subject"), [
-    ("Grade 0", "Mathematics"), ("Grade 7", "Mathematics"),
+    ("Grade 0", "Mathematics"), ("Grade 13", "Mathematics"),
     ("Grade 1", "Science"), ("Grade 2", "AralingPanlipunan"),
     ("Grade 4", "ReadingAndLiteracy"), ("Grade 4", "Unknown"),
 ])
@@ -81,10 +81,35 @@ def test_all_registered_students_receive_session_context_personality_and_voice()
         assert "subject_relation" not in reply.model_dump()
         payload = json.loads(client.models.generate_content.call_args.kwargs["contents"])
         assert payload["classroom_session"] == context.prompt_context()
-        assert payload["grade_level"] == "Grade 4"
+        assert payload["classroom_session"]["grade"] == "Grade 4"
         assert payload["knowledge_level"] == student.knowledge_level
         assert payload["context"]["persona_profile"] == student.personality
         assert tts.synthesize.call_args.kwargs["voice"] == student.voice
+
+
+@pytest.mark.parametrize(("grade","subject","level","strand"), [
+    ("Grade 2","English","elementary",None), ("Grade 8","Science","junior_high",None),
+    ("Grade 12","business_math","senior_high","ABM"),
+])
+@pytest.mark.parametrize(("words","language"), [
+    ("answer the question", "English"), ("sagutin mo ang tanong", "Filipino"),
+    ("ikaw ang sumagot", "Filipino"), ("ikaw na ang mag-answer", "Taglish"),
+    ("Ano ang halimbawa? Answer in English.", "English"),
+    ("Explain this. Sumagot ka sa Tagalog.", "Filipino"),
+    ("Ano ang ibig sabihin? Explain it in Taglish.", "Taglish"),
+])
+def test_multilingual_answers_keep_selected_context(grade,subject,level,strand,words,language):
+    router, client, tts = make_router("RELATED", "A response from the test model.")
+    context = ClassroomContext.from_selection(grade,subject,"practice",level,strand)
+    router.handle("What is an example?",session_id="class",classroom_context=context)
+    reply, = router.handle("Maria, "+words,session_id="class",classroom_context=context).responses
+    assert reply.speak and reply.action == "NONE" and reply.audio_url
+    payload = json.loads(client.models.generate_content.call_args.kwargs["contents"])
+    assert payload["language"] == language
+    assert payload["classroom_session"] == context.prompt_context()
+    if "?" not in words:
+        assert "What is an example?" in payload["context"]["session_summary"]
+    tts.synthesize.assert_called_once()
 
 
 @pytest.mark.parametrize("subject", ["Filipino", "Science", "Mathematics"])
@@ -100,6 +125,27 @@ def test_language_stays_independent_of_subject(subject, utterance, language):
     payload = json.loads(client.models.generate_content.call_args.kwargs["contents"])
     assert payload["language"] == language
     assert payload["classroom_session"]["subject"] == subject
+
+
+def test_student_prompt_receives_senior_high_grade_subject_and_strand_without_losing_personality():
+    router, client, _ = make_router("RELATED", "We can calculate the business cost from the values.")
+    context = ClassroomContext.from_selection(
+        "Grade 12", "business_math", "practice", "senior_high", "ABM"
+    )
+    student = next(item for item in router.registry.list_students() if item.student_id == "eva-mendoza")
+
+    result = router.handle(
+        "Eva, calculate the total cost.", session_id="db:512", classroom_context=context,
+    )
+    payload = json.loads(client.models.generate_content.call_args.kwargs["contents"])
+
+    assert result.target == "eva-mendoza"
+    assert payload["classroom_session"] == context.prompt_context()
+    assert payload["classroom_session"]["grade"] == "Grade 12"
+    assert payload["classroom_session"]["education_level"] == "Senior High"
+    assert payload["classroom_session"]["strand"] == "ABM"
+    assert payload["knowledge_level"] == "ADVANCED"
+    assert payload["context"]["persona_profile"] == student.personality
 
 
 def test_off_subject_answer_is_removed_but_directions_greetings_and_clarification_work():
@@ -196,7 +242,10 @@ def test_session_creation_and_voice_route_use_owned_database_context(monkeypatch
             assert start.status_code == 200
             coordinator._on_transcription("Maria, what is five plus five?")
             data = json.loads(provider.models.generate_content.call_args.kwargs["contents"])
-            assert data["classroom_session"] == {"grade": "Grade 4", "subject": "Mathematics", "session_mode": "assessment"}
+            assert data["classroom_session"] == {
+                "grade": "Grade 4", "education_level": "Elementary", "subject": "Mathematics",
+                "strand": None, "session_mode": "assessment",
+            }
             assert (await http.get("/microphone/responses", params={"session_id": first}, headers=headers[1])).status_code == 404
             assert (await http.post("/microphone/pause", json={"session_id": "classroom"})).status_code == 409
             reply = await http.get("/microphone/responses", params={"session_id": first}, headers=headers[0])
@@ -216,7 +265,10 @@ def test_session_creation_and_voice_route_use_owned_database_context(monkeypatch
             assert (await http.post("/microphone/cancel", headers=headers[0], json={"session_id": first})).status_code == 409
             coordinator._on_transcription("Maria, what does water turn into when it freezes?")
             data = json.loads(provider.models.generate_content.call_args.kwargs["contents"])
-            assert data["classroom_session"] == {"grade": "Grade 5", "subject": "Science", "session_mode": "practice"}
+            assert data["classroom_session"] == {
+                "grade": "Grade 5", "education_level": "Elementary", "subject": "Science",
+                "strand": None, "session_mode": "practice",
+            }
             assert (await http.post("/microphone/stop", headers=headers[1], json={"session_id": second})).status_code == 200
             assert (await http.post("/microphone/start", json={"session_id": "db:uninitialized"})).status_code == 409
 

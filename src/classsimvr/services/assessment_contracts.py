@@ -46,11 +46,14 @@ class AssessmentResultIndicator(BaseModel):
     observed: bool
     score: int | None = Field(default=None, ge=OBSERVED_SCORE_MIN, le=OBSERVED_SCORE_MAX)
     evidence: list[AssessmentEvidence] = Field(default_factory=list, max_length=20)
+    not_observed_reason: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def validate_observation(self) -> "AssessmentResultIndicator":
         if self.observed and self.score is None:
             raise ValueError("observed indicators require a score")
+        if self.observed and self.not_observed_reason is not None:
+            raise ValueError("observed indicators cannot have a Not Observed reason")
         if not self.observed and (self.score is not None or self.evidence):
             raise ValueError("not-observed indicators cannot contain score or evidence")
         return self
@@ -71,6 +74,7 @@ class AssessmentResultResponse(BaseModel):
 
 
 class ReportEvidenceResponse(BaseModel):
+    event_id: int | None = None
     t_start_s: float | None
     t_end_s: float | None
     note: str | None
@@ -82,6 +86,7 @@ class ReportIndicatorResponse(BaseModel):
     observed: bool
     score: int | None
     evidence: list[ReportEvidenceResponse]
+    not_observed_reason: str | None = None
 
 
 class ReportResponse(BaseModel):
@@ -91,6 +96,32 @@ class ReportResponse(BaseModel):
     model_assess: str | None
     indicators: list[ReportIndicatorResponse]
     transcript_feedback: dict | None = None
+
+
+class AssessmentReportSummary(BaseModel):
+    report_id: int
+    session_id: int
+    grade: str | None
+    education_level: str | None = None
+    subject: str | None
+    strand: str | None = None
+    subject_label: str | None = None
+    completed_at: datetime
+    duration_seconds: float | None
+    status: str
+    overall_score: float | None
+    observed_indicator_count: int | None = None
+    indicator_count: int | None = None
+    coverage_label: str | None = None
+    scoring_policy: str | None = None
+    summary: str | None
+
+
+class AssessmentReportListResponse(BaseModel):
+    items: list[AssessmentReportSummary]
+    total: int
+    limit: int
+    offset: int
 
 
 def _rubric(

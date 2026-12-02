@@ -52,6 +52,8 @@ class Report(Base):
     next_focus: Mapped[str | None] = mapped_column(Text)
     model_assess: Mapped[str | None] = mapped_column(Text)
     transcript_feedback: Mapped[dict | None] = mapped_column(JSON)
+    # Soft deletion keeps the original report and evidence available for retention/audit policy.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

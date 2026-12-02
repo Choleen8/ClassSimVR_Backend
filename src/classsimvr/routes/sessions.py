@@ -4,11 +4,12 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as DbSession
 
 from ..database import get_session
-from ..models import Session
+from ..models import AssessmentJob, Report, Session
 from ..services.transcript_assessment import lock_session
 from ..services.auth import bearer_scheme, get_current_account
 from ..services.persona_contracts import AssignedPersonaResponse
@@ -40,7 +41,9 @@ def _session_response(session) -> SessionResponse:
         session_id=session.session_id,
         trainee_id=session.trainee_id,
         grade=session.grade,
+        education_level=session.education_level,
         subject=session.subject,
+        strand=session.strand,
         topic=session.topic,
         session_mode=session.session_mode,
         competency=session.competency,
@@ -76,12 +79,14 @@ def create_session(
 
 
 def _history_response(session) -> TraineeHistoryResponse:
-    report = session.report
+    report = session.report if session.report is not None and session.report.deleted_at is None else None
     return TraineeHistoryResponse(
         session_id=session.session_id,
         trainee_id=session.trainee_id,
         grade=session.grade,
+        education_level=session.education_level,
         subject=session.subject,
+        strand=session.strand,
         topic=session.topic,
         session_mode=session.session_mode,
         competency=session.competency,
@@ -115,7 +120,8 @@ def get_trainee_history(
         raise HTTPException(status_code=404, detail=str(error)) from error
     owns_history = credentials is not None and get_current_account(credentials, db).trainee_id == trainee_id
     return [_history_response(session) for session in sessions
-            if session.assessment_started_at is None or (owns_history and session.assessment_status == "gradable")]
+            if session.status != "abandoned"
+            and (session.assessment_started_at is None or (owns_history and session.assessment_status == "gradable"))]
 
 
 def _student_response(assignment) -> AssignedPersonaResponse:
@@ -181,7 +187,7 @@ def _lifecycle_response(session) -> SessionLifecycleResponse:
 def _transition(service_method, session_id: int, db: DbSession):
     try:
         session = lock_session(db, session_id)
-        if session is not None and session.assessment_started_at is not None:
+        if session is not None and (session.assessment_started_at is not None or session.status == "abandoned"):
             raise HTTPException(status_code=409, detail="The timed assessment manages its own lifecycle.")
         return _lifecycle_response(service_method(db, session_id))
     except SessionNotFoundError as error:
@@ -234,10 +240,44 @@ def reset_session(
 ) -> SessionLifecycleResponse:
     try:
         session = lock_session(db, session_id)
-        if session is not None and session.assessment_started_at is not None:
+        if session is not None and (session.assessment_started_at is not None or session.status == "abandoned"):
             raise HTTPException(status_code=409, detail="Start a new classroom instead of resetting a timed assessment.")
         return _lifecycle_response(service.reset_session(db, session_id))
     except SessionNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except SessionLifecycleError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/sessions/{session_id}/abandon", response_model=SessionLifecycleResponse)
+def abandon_session(
+    session_id: int,
+    db: DbSession = Depends(get_session),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> SessionLifecycleResponse:
+    from ..services.transcript_assessment import utc_now
+    from .microphone import get_microphone_manager
+
+    account = get_current_account(credentials, db)
+    session = lock_session(db, session_id)
+    if session is None or session.trainee_id != account.trainee_id:
+        raise HTTPException(status_code=404, detail="classroom session was not found")
+    job = db.scalar(select(AssessmentJob).where(AssessmentJob.session_id == session_id))
+    if db.get(Report, session_id) is not None or (job is not None and job.status == "completed"):
+        return _lifecycle_response(session).model_copy(update={"status": "completed"})
+    if session.status not in {"running", "paused", "ending", "abandoned"}:
+        raise HTTPException(status_code=409, detail="This session cannot be abandoned.")
+    session.status = "abandoned"
+    session.assessment_status = "not_gradable"
+    session.assessment_message = "Classroom session ended without a performance report."
+    if job is not None:
+        job.status = "cancelled"
+        job.completed_at = job.completed_at or utc_now()
+    db.commit()
+    response = _lifecycle_response(session)
+    try:
+        get_microphone_manager().cancel_abandoned_capture(f"db:{session_id}")
+    except Exception as error:
+        logger.warning("Abandoned session microphone cleanup failed: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Microphone cleanup could not be confirmed. Retry quit.") from error
+    return response

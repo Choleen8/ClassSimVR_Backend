@@ -10,7 +10,7 @@ from .behavior import BehaviorService, classify_teacher_input
 from .contracts import BehaviorRequest, BehaviorResponse
 from .session_contracts import ClassroomContext
 from .tts import TextToSpeechService
-from .student_registry import StudentNotFoundError, StudentProfile, StudentRegistry
+from .student_registry import StudentNotFoundError, StudentProfile, StudentRegistry, StudentResolution
 
 
 StudentRoute = StudentProfile
@@ -22,11 +22,6 @@ _ADDRESS_STOP_WORDS = {
     "me", "na", "please", "raise", "sit", "sino", "stand", "students", "tell", "the", "to",
     "tumayo", "umupo", "up", "upo", "what", "when", "where", "who", "why", "will", "would",
     "you", "ka", "mo", "kayo", "pwede", "puwede", "ng", "ngayon", "than", "down",
-}
-_DIRECT_ADDRESS_CUES = {
-    "stand", "up", "sit", "down", "please", "tumayo", "tayo", "umupo", "upo",
-    "maupo", "introduce", "explain", "tell", "magpakilala", "pakilala", "raise", "lower",
-    "itaas", "ibaba",
 }
 
 
@@ -83,7 +78,10 @@ class MicrophoneCommandRouter:
             self.registry.expire_hand_raises(session_id),
         )
         command_started = time.perf_counter()
-        intent = classify_teacher_input(transcript)
+        resolution = self.registry.resolve_with_status(transcript)
+        self._last_latency_ms["student_name_detection"] = round((time.perf_counter() - command_started) * 1000, 2)
+        command_started = time.perf_counter()
+        intent = classify_teacher_input(transcript, resolution.matched_aliases)
         self._last_latency_ms["command_recognition"] = round(
             (time.perf_counter() - command_started) * 1000, 2
         )
@@ -104,19 +102,14 @@ class MicrophoneCommandRouter:
                 (time.perf_counter() - pipeline_started) * 1000, 2
             )
             return result
-        # A teacher may invite volunteers, but cannot directly force a student
-        # to raise a hand. Treat direct raise-hand wording as a no-op.
-        if self._is_direct_raise_hand_command(transcript):
-            logger.info("Ignored direct raise-hand command")
-            return CommandResult(
-                target="classroom" if lifecycle_responses else "none",
-                responses=lifecycle_responses,
-            )
-        target_students = self._targets(transcript, default_persona_id)
+        target_students = self._targets(transcript, resolution)
         self._last_latency_ms["student_routing"] = round(
             (time.perf_counter() - routing_started) * 1000, 2
         )
-        if intent.speak:
+        if not target_students and (resolution.ambiguous or resolution.profile is not None):
+            return CommandResult(target="classroom" if lifecycle_responses else "none", responses=lifecycle_responses)
+        previous_question = self.registry.get_classroom_question(session_id) if intent.answer_previous else ""
+        if intent.speak and not intent.answer_previous:
             self.registry.record_classroom_question(session_id, transcript)
         responses: list[BehaviorResponse] = list(lifecycle_responses)
         classroom_wide = self._is_classroom_wide(transcript)
@@ -130,10 +123,11 @@ class MicrophoneCommandRouter:
                 (time.perf_counter() - pipeline_started) * 1000, 2
             )
             return CommandResult(target="classroom" if responses else "none", responses=responses)
-        responses.extend(self._lower_hand_responses(
-            session_id,
-            self.registry.lower_raised_hands(session_id, reason="student_selected"),
-        ))
+        if intent.action not in {"RAISE_HAND", "LOWER_HAND"}:
+            responses.extend(self._lower_hand_responses(
+                session_id,
+                self.registry.lower_raised_hands(session_id, reason="student_selected"),
+            ))
         memory_ms = 0.0
         tts_ms = 0.0
         for student in target_students:
@@ -177,7 +171,18 @@ class MicrophoneCommandRouter:
                 name_only_address=name_only_address,
                 acknowledgment_required=not classroom_wide,
             )
+            request._address_aliases = resolution.matched_aliases
+            request._previous_question = previous_question
+            if previous_question:
+                request.session_summary = f"Previous classroom question: {previous_question}\n{request.session_summary}"[:12000]
             reply = self.behavior.generate_reply(request)
+            if reply.action in {"STAND", "SIT", "RAISE_HAND", "LOWER_HAND"} and (
+                reply.action not in student.supported_actions
+                or not self.registry.apply_direct_action(session_id, student.student_id, reply.action)
+            ):
+                reply = reply.model_copy(update={"action": "NONE"})
+                if not intent.speak:
+                    reply = reply.model_copy(update={"speak": False, "dialogue": "", "audio_url": None})
             if reply.action in {"THINKING", "IDK"} and reply.action not in student.supported_actions:
                 reply = reply.model_copy(update={"action": "NONE"})
             thinking_response: BehaviorResponse | None = None
@@ -337,9 +342,7 @@ class MicrophoneCommandRouter:
             self.registry.expire_hand_raises(session_id),
         )
 
-    def _targets(self, transcript: str, default_persona_id: str) -> list[StudentRoute]:
-        text = transcript.casefold()
-        name_started = time.perf_counter()
+    def _targets(self, transcript: str, resolution: StudentResolution) -> list[StudentRoute]:
         # Classroom-specific standalone call, not a general name alias: "one"
         # within a question, numbered instruction, or command stays unchanged.
         if self._normalized_address_text(transcript) == "one":
@@ -348,15 +351,8 @@ class MicrophoneCommandRouter:
             except StudentNotFoundError:
                 logger.info("Standalone One ignored: Juan Cruz is not registered")
                 return []
-            self._last_latency_ms["student_name_detection"] = round(
-                (time.perf_counter() - name_started) * 1000, 2
-            )
             logger.info("Standalone student call matched student=%s", student.student_id)
             return [student]
-        resolution = self.registry.resolve_with_status(text)
-        self._last_latency_ms["student_name_detection"] = round(
-            (time.perf_counter() - name_started) * 1000, 2
-        )
         if resolution.ambiguous:
             logger.warning(
                 "Student routing rejected ambiguous address aliases=%s",
@@ -379,24 +375,24 @@ class MicrophoneCommandRouter:
             )
             return [resolution.profile]
 
+        if self._is_classroom_wide(transcript):
+            return self.registry.list_students()
         if self._has_explicit_address(transcript):
             logger.warning("Student routing rejected unrecognized explicit address")
             return []
 
-        classroom_wide = self._is_classroom_wide(transcript)
-        if classroom_wide:
-            return self.registry.list_students()
         logger.info("No explicit student address; ignoring individual transcript")
         return []
 
     @staticmethod
     def _is_classroom_wide(transcript: str) -> bool:
-        text = transcript.casefold()
-        return MicrophoneCommandRouter._is_autonomous_hand_raise_request(text) or any(
-            phrase in text for phrase in (
-                "everyone", "all students", "buong klase", "classroom", "lahat",
-            )
-        )
+        text = MicrophoneCommandRouter._normalized_address_text(transcript)
+        for phrase in ("everyone", "all students", "buong klase", "classroom", "lahat"):
+            if text.startswith(phrase + " "):
+                return True
+            if text.endswith(" " + phrase) and classify_teacher_input(text, ()).action != "NONE":
+                return True
+        return False
 
     @staticmethod
     def _is_autonomous_hand_raise_request(text: str) -> bool:
@@ -407,19 +403,12 @@ class MicrophoneCommandRouter:
             "who can answer", "sino ang gustong sumagot", "sino ang nakakaalam ng sagot",
             "sino ang may sagot", "sino ang sasagot", "may gustong sumagot",
             "sino ang gustong magbigay ng sagot", "who wants sumagot", "sino wants to answer",
-            "anyone gustong sumagot",
+            "anyone gustong sumagot", "sino ang may gustong sumagot", "sino ang gustong magtaas ng kamay",
+            "sino ang gustong mag answer",
         )
-        return any(phrase in normalized for phrase in phrases)
-
-    @staticmethod
-    def _is_direct_raise_hand_command(text: str) -> bool:
-        normalized = MicrophoneCommandRouter._normalized_address_text(text)
-        phrases = (
-            "raise your hand", "raise hand", "put your hand up", "taas kamay",
-            "taas ang kamay", "itaas ang kamay", "itaas mo ang kamay",
-            "itaas ang iyong kamay", "taas ang kamay mo",
-        )
-        return any(re.search(rf"\b{re.escape(phrase)}\b", normalized) for phrase in phrases)
+        invitation = re.sub(r"^(?:class|everyone|buong klase) ", "", normalized)
+        invitation = re.sub(r" (?:this question|the question|nito|po)$", "", invitation)
+        return invitation in phrases
 
     @staticmethod
     def _normalized_address_text(transcript: str) -> str:
@@ -447,8 +436,10 @@ class MicrophoneCommandRouter:
             if re.search(rf",\s*{re.escape(alias)}(?:[.!?]|$)", punctuation_text):
                 return True
             if normalized.endswith(f" {alias}"):
-                prefix = normalized[: -(len(alias) + 1)].split()
-                if _DIRECT_ADDRESS_CUES.intersection(prefix):
+                prefix = normalized[: -(len(alias) + 1)]
+                intent = classify_teacher_input(prefix, ())
+                if (intent.action != "NONE" or intent.answer_previous or
+                        prefix in {"introduce yourself", "please introduce yourself", "magpakilala ka", "pakilala ka"}):
                     return True
         return False
 

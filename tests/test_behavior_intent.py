@@ -1,4 +1,15 @@
 from classsimvr.services.behavior import classify_teacher_input, infer_response_language
+import pytest
+
+
+@pytest.mark.parametrize("utterance", [
+    "Ethan, bakit tayo natutulog?", "Ethan, what does stand up mean?",
+    "Ethan, explain why we sit down.", "Maria, bakit itaas ang kamay?",
+    "Ethan, what happens if I stop talking?", "Ethan, how do you raise your hand?",
+])
+def test_classroom_questions_about_commands_only_request_speech(utterance):
+    intent = classify_teacher_input(utterance)
+    assert intent.action == "NONE" and intent.speak
 
 
 def test_physical_commands_do_not_request_speech():
@@ -6,7 +17,7 @@ def test_physical_commands_do_not_request_speech():
         "Please stand up": "STAND",
         "Stand up": "STAND",
         "Please sit down": "SIT",
-        "Raise your hand": "NONE",
+        "Raise your hand": "RAISE_HAND",
         "Put your hand down": "LOWER_HAND",
     }
 
@@ -81,9 +92,9 @@ def test_natural_english_tagalog_and_taglish_posture_requests_stay_silent():
 
 def test_tagalog_hand_commands_are_recognized_as_physical_only():
     cases = {
-        "Maria, itaas mo ang kamay mo": "NONE",
-        "Itaas ang kamay, Maria": "NONE",
-        "Maria, taas kamay": "NONE",
+        "Maria, itaas mo ang kamay mo": "RAISE_HAND",
+        "Itaas ang kamay, Maria": "RAISE_HAND",
+        "Maria, taas kamay": "RAISE_HAND",
         "Ibagsak ang kamay mo, Maria": "LOWER_HAND",
         "Maria, ibaba ang kamay": "LOWER_HAND",
     }

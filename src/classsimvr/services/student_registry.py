@@ -463,13 +463,13 @@ class StudentRegistry:
                 matches = self._fuzzy_matches(normalized_text)
         if not matches:
             return StudentResolution(profile=None)
+        # Different lengths do not disambiguate two distinct registered students.
+        if len({profile.student_id for _, profile in matches}) > 1:
+            return StudentResolution(profile=None, ambiguous=True, matched_aliases=tuple(a for a, _ in matches))
         longest = max(len(alias) for alias, _ in matches)
         top_matches = [(alias, profile) for alias, profile in matches if len(alias) == longest]
-        profiles = {profile.student_id: profile for _, profile in top_matches}
         aliases = tuple(alias for alias, _ in top_matches)
-        if len(profiles) != 1:
-            return StudentResolution(profile=None, ambiguous=True, matched_aliases=aliases)
-        return StudentResolution(profile=next(iter(profiles.values())), matched_aliases=aliases)
+        return StudentResolution(profile=top_matches[0][1], matched_aliases=aliases)
 
     def _fuzzy_matches(self, normalized_text: str) -> list[tuple[str, StudentProfile]]:
         """Return only high-confidence single-token speech-name matches.
@@ -630,6 +630,22 @@ class StudentRegistry:
                 "last_action": "RAISE_HAND",
                 "volunteer_round": round_number,
             })
+            return True
+
+    def apply_direct_action(self, session_id: str, student_id: str, action: str) -> bool:
+        """Track the last commanded posture separately from speech and hand state."""
+        with self._lock:
+            state = self.get_session_state(session_id, student_id)
+            if action == "RAISE_HAND":
+                return self.mark_hand_raised(session_id, student_id, round_number=0)
+            if action == "LOWER_HAND":
+                if state.data.get("hand_raised") is False:
+                    return False
+                state.data.update(hand_raised=False, hand_raised_at=None, hand_lowered_reason="direct")
+            if action in {"STAND", "SIT"}:
+                if state.data.get("commanded_posture") == action:
+                    return False
+                state.data["commanded_posture"] = action
             return True
 
     def lower_raised_hands(

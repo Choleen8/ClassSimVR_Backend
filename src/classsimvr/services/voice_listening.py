@@ -313,7 +313,7 @@ class VoiceListeningService:
         self._active_device: str | None = None
         self._started_at: float | None = None
         self._recorder: MicrophoneRecorder | None = None
-        self._utterances: queue.Queue[tuple[bytes, float, float | None, float, float | None] | None] = queue.Queue(maxsize=8)
+        self._utterances: queue.Queue[tuple[bytes, float, float | None, float, float | None] | None] = queue.Queue(maxsize=9)
         self._speech_started_at: float | None = None
         self._command_timing = threading.local()
         self._worker: threading.Thread | None = None
@@ -343,10 +343,14 @@ class VoiceListeningService:
         if setter is not None:
             setter(student_names)
 
+    def check_start_available(self) -> None:
+        with self._lock:
+            if self._state != "idle" or (self._worker is not None and self._worker.is_alive()):
+                raise MicrophoneBusyError("microphone listening is already enabled")
+
     def start(self, device_name: str | None = None) -> dict:
         with self._lock:
-            if self._state != "idle":
-                raise MicrophoneBusyError("microphone listening is already enabled")
+            self.check_start_available()
             self._clear_queue()
             self._vad.reset()
             begin_calibration = getattr(self._vad, "begin_calibration", None)
@@ -429,10 +433,11 @@ class VoiceListeningService:
             self._state = "listening"
             return self.status()
 
-    def stop(self) -> dict:
+    def seal_capture(self) -> None:
+        """Release the device and enqueue the tail while keeping the worker alive."""
         with self._lock:
             if self._state == "idle":
-                return self.status()
+                return
             recorder = self._recorder
             self._recorder = None
             self._state = "stopping"
@@ -441,19 +446,18 @@ class VoiceListeningService:
             first, last = self._speech_started_at, self._last_non_silent_at
             if was_active and pending:
                 self._speech_ended += 1
-        for audio_bytes in pending:
-            self._enqueue(audio_bytes, last, first_speech_at=first)
+            for audio_bytes in pending:
+                self._enqueue(audio_bytes, last, first_speech_at=first, final_chunk=True)
         if recorder is not None:
             try:
                 recorder.stop()
             except Exception as error:
-                self._utterances.join()
-                self._shutdown_worker()
                 with self._lock:
-                    self._state = "idle"
-                    self._active_device = None
-                    self._started_at = None
+                    self._recorder = recorder
                 raise MicrophoneError("microphone could not be stopped") from error
+
+    def stop(self) -> dict:
+        self.seal_capture()
         self._utterances.join()
         self._shutdown_worker()
         with self._lock:
@@ -470,9 +474,15 @@ class VoiceListeningService:
             self._clear_queue()
             self._accept_results = False
             self._state = "stopping"
-        if recorder is not None:
-            recorder.stop()
-        self._shutdown_worker()
+        try:
+            if recorder is not None:
+                recorder.stop()
+        except Exception as error:
+            with self._lock:
+                self._recorder = recorder
+            raise MicrophoneError("microphone could not be released") from error
+        finally:
+            self._shutdown_worker()
         with self._lock:
             self._state = "idle"
             self._active_device = None
@@ -534,6 +544,8 @@ class VoiceListeningService:
             pass
 
     def _on_audio_chunk(self, audio_bytes: bytes) -> None:
+        captured_at = time.perf_counter()
+        # Serialize VAD access with pause, stop and assessment finalization.
         with self._lock:
             if self._state != "listening":
                 return
@@ -541,26 +553,24 @@ class VoiceListeningService:
             self._captured_bytes += len(audio_bytes)
             was_active = self._vad.speech_active
             hold_threshold = self._vad._hold_threshold()
-        vad_started = time.perf_counter()
-        utterances = self._vad.process(audio_bytes)
-        self._last_vad_ms = round((time.perf_counter() - vad_started) * 1000, 2)
-        with self._lock:
+            vad_started = time.perf_counter()
+            utterances = self._vad.process(audio_bytes)
+            self._last_vad_ms = round((time.perf_counter() - vad_started) * 1000, 2)
             rms, peak = self._vad.last_rms, self._vad.last_peak
             self._last_rms = rms
             self._peak_volume = max(self._peak_volume, peak)
             if rms >= hold_threshold:
                 self._non_silent_frames += 1
             if self._vad.last_speech_detected:
-                self._last_non_silent_at = time.perf_counter()
+                self._last_non_silent_at = captured_at
             is_active = self._vad.speech_active
             if not was_active and is_active:
-                self._speech_started_at = time.perf_counter() - len(audio_bytes) / (2 * self._sample_rate)
+                self._speech_started_at = captured_at - len(audio_bytes) / (4 * self._sample_rate)
                 self._speech_started += 1
                 logger.info("VAD speech started rms=%.5f peak=%.5f threshold=%.5f", rms, peak, self._vad.threshold)
             if was_active and (not is_active or utterances):
                 self._speech_ended += 1
-        for utterance in utterances:
-            with self._lock:
+            for utterance in utterances:
                 self._utterances_detected += 1
                 utterance_end = time.perf_counter()
                 self._last_utterance_end_at = utterance_end
@@ -570,15 +580,18 @@ class VoiceListeningService:
                     )
                 self._enqueue(utterance, self._last_non_silent_at, self._last_vad_ms, self._speech_started_at)
                 self._speech_started_at = None
-            logger.info("VAD completed utterance bytes=%s sample_rate=%s", len(utterance), self._sample_rate)
+                logger.info("VAD completed utterance bytes=%s sample_rate=%s", len(utterance), self._sample_rate)
 
     def _enqueue(
         self, audio_bytes: bytes, last_speech_at: float | None = None,
-        vad_ms: float = 0.0, first_speech_at: float | None = None,
+        vad_ms: float = 0.0, first_speech_at: float | None = None, *, final_chunk: bool = False,
     ) -> None:
         if not audio_bytes:
             return
         try:
+            # Keep one slot for the last in-flight utterance when capture is sealed.
+            if not final_chunk and self._utterances.qsize() >= self._utterances.maxsize - 1:
+                raise queue.Full
             self._utterances.put_nowait((audio_bytes, time.perf_counter(), last_speech_at, vad_ms, first_speech_at))
         except queue.Full:
             with self._lock:
@@ -658,10 +671,12 @@ class VoiceListeningService:
 
     def _shutdown_worker(self) -> None:
         self._stop_worker = True
-        self._put_sentinel()
         if self._worker is not None:
-            self._worker.join(timeout=5.0)
-        self._worker = None
+            if self._worker.is_alive():
+                self._put_sentinel()
+                self._worker.join(timeout=5.0)
+            if not self._worker.is_alive():
+                self._worker = None
 
     def _put_sentinel(self) -> None:
         try:

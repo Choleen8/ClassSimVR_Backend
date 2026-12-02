@@ -13,6 +13,7 @@ from .routes.turns import router as turn_router
 from .routes.microphone import microphone_manager, router as microphone_router
 from .routes.students import router as student_registry_router
 from .routes.websocket import router as websocket_router
+from .routes.curriculum import router as curriculum_router
 
 app = FastAPI(title="ClassSim VR API")
 audio_dir = Path(__file__).resolve().parents[2] / "audio"
@@ -29,6 +30,7 @@ app.include_router(turn_router)
 app.include_router(microphone_router)
 app.include_router(student_registry_router)
 app.include_router(websocket_router)
+app.include_router(curriculum_router)
 app.include_router(oauth_router)
 
 

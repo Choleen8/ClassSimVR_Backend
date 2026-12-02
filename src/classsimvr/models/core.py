@@ -33,7 +33,9 @@ class Session(Base):
         ForeignKey("trainee.trainee_id", ondelete="CASCADE"), nullable=False
     )
     grade: Mapped[str | None] = mapped_column(String(50))
+    education_level: Mapped[str | None] = mapped_column(String(32))
     subject: Mapped[str | None] = mapped_column(String(100))
+    strand: Mapped[str | None] = mapped_column(String(32))
     topic: Mapped[str | None] = mapped_column(String(200))
     session_mode: Mapped[str] = mapped_column(
         String(20), default="practice", nullable=False

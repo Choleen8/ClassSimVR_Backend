@@ -124,6 +124,83 @@ class FakeTTS:
         return "http://127.0.0.1:8000/audio/test.mp3"
 
 
+@pytest.mark.parametrize(("utterance", "expected"), [
+    ("Ethan, stand up.", "STAND"), ("Ethan, please stand.", "STAND"),
+    ("Ethan, tumayo ka.", "STAND"), ("Tumayo ka, Etan.", "STAND"),
+    ("Ethan Luna, pakitayo.", "STAND"), ("pakitayo Ethan", "STAND"),
+    ("Ethan, tumayo ka nga.", "STAND"), ("Ethan, mag-stand up ka.", "STAND"),
+    ("Ethan, stand ka muna.", "STAND"), ("Ethan, sit down.", "SIT"),
+    ("Umupo ka Ethan", "SIT"), ("Ethan, maupo ka na.", "SIT"),
+    ("Ethan, pakiumupo.", "SIT"), ("Ethan, sit down ka na.", "SIT"),
+    ("Ethan, raise your hand.", "RAISE_HAND"), ("Ethan, itaas mo ang kamay mo.", "RAISE_HAND"),
+    ("Ethan, magtaas ka ng kamay.", "RAISE_HAND"), ("Ethan, raise hand ka.", "RAISE_HAND"),
+    ("Ethan, ibaba mo ang kamay mo.", "LOWER_HAND"), ("Ethan, lower hand ka na.", "LOWER_HAND"),
+    ("Ethan, stop talking.", "STOP_TALKING"), ("Ethan, tumigil ka muna sa pagsasalita.", "STOP_TALKING"),
+    ("Ethan, stop ka muna.", "STOP_TALKING"),
+])
+def test_multilingual_direct_commands(utterance, expected):
+    from unittest.mock import Mock
+
+    client, tts = Mock(), Mock()
+    tts.synthesize.return_value = "/audio/test.mp3"
+    router = MicrophoneCommandRouter(behavior=BehaviorService(client=client), tts=tts)
+    result = router.handle(utterance, session_id="named")
+    assert result.target == "ethan-luna"
+    reply, = result.responses
+    assert reply.action == expected
+    assert reply.speak == (expected in {"SIT", "STAND"})
+    assert tts.synthesize.call_count == int(reply.speak)
+    client.models.generate_content.assert_not_called()
+
+
+def test_duplicate_posture_and_hand_actions_are_silent_and_session_specific():
+    router = MicrophoneCommandRouter(behavior=BehaviorService(client=object()), tts=FakeTTS())
+    def actions(words, session="one"):
+        return [(r.action, r.speak) for r in router.handle(words, session_id=session).responses]
+    assert actions("Ethan, pakitayo") == [("STAND", True)]
+    assert actions("Ethan!")
+    assert actions("Ethan, stand up") == [("NONE", False)]
+    assert actions("Ethan, stand up", "two") == [("STAND", True)]
+    assert actions("Ethan, umupo ka") == [("SIT", True)]
+    assert actions("Ethan, sit down ka na") == [("NONE", False)]
+    assert actions("Maria, raise your hand") == [("RAISE_HAND", False)]
+    assert actions("Ethan, magtaas ka ng kamay") == [("RAISE_HAND", False)]
+    assert actions("Ethan, raise hand ka") == [("NONE", False)]
+    assert actions("Ethan, ibaba mo ang kamay mo") == [("LOWER_HAND", False)]
+    assert router.registry.get_session_state("one", "maria-sandoval").data["hand_raised"]
+
+
+@pytest.mark.parametrize("utterance", ["Ethan and Andrea Guinto, pakitayo.", "Unknown, tumayo ka.",
+                                       "Pakitayo, Unknown.", "I saw Andrea yesterday.",
+                                       "Tell me about Ethan.", "Nico, explain this to everyone."])
+def test_unsafe_addresses_never_dispatch(utterance):
+    router = MicrophoneCommandRouter(behavior=FakeBehavior(), tts=FakeTTS())
+    assert router.handle(utterance, session_id="safe").responses == []
+
+
+@pytest.mark.parametrize("utterance", ["Sino ang may gustong sumagot?", "Sino ang gustong magtaas ng kamay?",
+                                       "Who wants sumagot?", "Sino ang gustong mag-answer?"])
+def test_multilingual_invitations_go_through_volunteer_selector(utterance):
+    from unittest.mock import Mock
+    behavior = Mock()
+    behavior.latency_status.return_value = {}
+    behavior.decide_classroom_volunteers.return_value = {"judy-castillo": "RAISE_HAND"}
+    router = MicrophoneCommandRouter(behavior=behavior, tts=FakeTTS())
+    result = router.handle(utterance, session_id="class")
+    assert result.target == "classroom"
+    assert [(x.persona_id, x.action) for x in result.responses] == [("judy-castillo", "RAISE_HAND")]
+    behavior.generate_reply.assert_not_called()
+
+
+def test_discussing_invitation_does_not_start_a_volunteer_round():
+    behavior = FakeBehavior()
+    router = MicrophoneCommandRouter(behavior=behavior, tts=FakeTTS())
+    result = router.handle("Maria, what does 'sino ang gustong mag-answer' mean?", session_id="discussion")
+    assert result.target == "maria-sandoval"
+    assert len(behavior.inputs) == 1
+    assert all(item.action != "RAISE_HAND" for item in result.responses)
+
+
 @pytest.mark.parametrize("alias", [
     "Juan", "Juan Cruz", "Jun", "Jun Cruz", "Juwan", "Juwan Cruz", "Huan",
     "Huan Cruz", "One Cruz",

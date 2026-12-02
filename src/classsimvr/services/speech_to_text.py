@@ -106,8 +106,14 @@ class SpeechToTextService:
                     "Whisper detected %s; retrying utterance with Tagalog language hint",
                     detected_language,
                 )
-                tagalog_text, _ = self._transcribe_once(model, audio, language="tl")
-                if tagalog_text:
+                quality = {}
+                tagalog_text, _ = self._transcribe_once(model, audio, language="tl", quality=quality)
+                # A language hint may change the spelling of the whole utterance.
+                # Keep an already recognized addressee if the retry loses or changes it.
+                original_names = self._mentioned_students(text)
+                no_speech = quality.get("no_speech_prob")
+                if (tagalog_text and (no_speech is None or no_speech <= 0.5)
+                        and (not original_names or original_names == self._mentioned_students(tagalog_text))):
                     text = tagalog_text
             elif (
                 self.retry_tagalog_on_arabic_short_utterance
@@ -131,6 +137,11 @@ class SpeechToTextService:
     @staticmethod
     def _name_key(text: str) -> str:
         return " ".join(re.findall(r"\w+", text.casefold()))
+
+    def _mentioned_students(self, text: str) -> set[str]:
+        words = set(self._name_key(text).split())
+        names = self._student_names or tuple(student.name for student in DEFAULT_STUDENT_PROFILES)
+        return {name for name in names if self._name_key(name).partition(" ")[0] in words}
 
     def _resolve_short_name(self, model, audio, text: str) -> str:
         if not self.retry_short_names or len(audio) > 4 * 16_000:
@@ -233,7 +244,8 @@ class SpeechToTextService:
             "Classroom speech in English, Filipino, Tagalog, or Taglish. "
             "Recognize short student names exactly as spoken. Student names include "
             f"{names}. First-name calls include {first_names}. "
-            "Preserve the spoken names and distinguish them from ordinary numbers using context."
+            "Classroom vocabulary: tumayo, pakitayo, umupo, pakiumupo, mag-stand up, "
+            "itaas ang kamay, sagutin ang tanong. Preserve names and spoken numbers."
         )
 
     def _get_model(self):

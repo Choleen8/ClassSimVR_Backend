@@ -243,6 +243,26 @@ def test_duplicate_transcription_is_executed_once():
     coordinator.shutdown()
 
 
+def test_fifty_minutes_of_unique_commands_keeps_response_and_dedup_buffers_bounded(monkeypatch):
+    from unittest.mock import Mock
+    import classsimvr.routes.microphone as microphone
+
+    coordinator = ListeningCoordinator()
+    coordinator.router = Mock()
+    coordinator.router.handle.return_value = CommandResult(target="none", responses=[])
+    coordinator.router.latency_status.return_value = {}
+    now = [0.0]
+    monkeypatch.setattr(microphone.time, "monotonic", lambda: now[0])
+    for second in range(0, 3000, 5):
+        now[0] = float(second)
+        coordinator._on_transcription(f"Question number {second}")
+    assert coordinator._routes_completed == 600
+    assert len(coordinator._queues["classroom"]) == len(coordinator._queue_enqueued_at["classroom"]) == 100
+    assert len(coordinator._recent_command_fingerprints) == 1
+    assert len(coordinator._executed_command_ids) == 100
+    coordinator.shutdown()
+
+
 def test_repeated_start_stop_invalidates_previous_generation_safely():
     coordinator = ListeningCoordinator()
 

@@ -237,3 +237,35 @@ def test_listener_warms_transcriber_before_recording():
     service.stop()
 
     assert transcriber.warmup_calls == 1
+
+
+def test_seal_capture_keeps_the_buffered_utterance_and_its_original_timestamps():
+    from unittest.mock import Mock
+
+    recorder = Mock(sample_rate=16_000, host_api=None)
+    transcriber = Mock()
+    transcriber.transcribe.return_value = "Why are the groups equal?"
+    recorded = []
+    service = VoiceListeningService(
+        recorder_factory=lambda _: recorder,
+        transcriber=transcriber,
+        on_transcription=lambda text: recorded.append((text, service.current_speech_bounds())),
+        vad=VoiceActivityDetector(silence_ms=1500, threshold=0.01, pre_roll_ms=0),
+    )
+    service.start()
+    callback = recorder.start.call_args.args[0]
+    try:
+        before = time.perf_counter()
+        callback(pcm_frame(0.2))
+        cutoff = time.perf_counter()
+        service.seal_capture()
+        callback(pcm_frame(0.2))
+        assert service.wait_for_idle(timeout=2.0)
+        assert len(recorded) == 1
+        text, (first, last) = recorded[0]
+        assert text == "Why are the groups equal?"
+        assert before - 0.021 < first < last <= cutoff
+        assert service.status()["state"] == "stopping"
+    finally:
+        service.stop()
+    recorder.stop.assert_called_once()
