@@ -24,7 +24,7 @@ COPY scripts ./scripts
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
 COPY docker/healthcheck.py ./docker/healthcheck.py
 
-RUN mkdir -p /app/audio \
+RUN mkdir -p /app/audio /app/private_tts \
     && chmod +x /app/docker/entrypoint.sh \
     && chown -R classsimvr:classsimvr /app
 

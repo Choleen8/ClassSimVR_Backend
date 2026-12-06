@@ -1,6 +1,4 @@
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from pathlib import Path
 
 from .routes.behavior import router as behavior_router
 from .routes.health import router as health_router
@@ -14,11 +12,11 @@ from .routes.microphone import microphone_manager, router as microphone_router
 from .routes.students import router as student_registry_router
 from .routes.websocket import router as websocket_router
 from .routes.curriculum import router as curriculum_router
+from .routes.tts_media import install_tts_media
+from .services.tts_media import TTSMedia
 
 app = FastAPI(title="ClassSim VR API")
-audio_dir = Path(__file__).resolve().parents[2] / "audio"
-audio_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/audio", StaticFiles(directory=audio_dir), name="audio")
+install_tts_media(app, TTSMedia.from_env())
 app.include_router(behavior_router)
 app.include_router(health_router)
 app.include_router(persona_router)

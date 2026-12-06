@@ -8,6 +8,7 @@ __pycache__/
 .superpowers/
 tests/
 audio/*.mp3
+private_tts/
 *.log
 README.md
 AGENTS.md

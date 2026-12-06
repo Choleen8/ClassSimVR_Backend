@@ -3,21 +3,24 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict, deque
 from threading import RLock
 from hashlib import sha256
+import json
 import logging
 import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as DbSession
 
-from ..database import get_session
-from ..models import Session
+from ..database import SessionLocal, get_session
+from ..models import Session, VoiceClipReceipt
 from ..services.auth import bearer_scheme, get_current_account
 from ..services.session_contracts import ClassroomContext
-from ..services.transcript_assessment import record_microphone_events
+from ..services.transcript_assessment import add_microphone_events, record_microphone_events, utc_now
 
 from ..services.behavior import BehaviorService
 from ..services.contracts import BehaviorResponse
@@ -25,10 +28,59 @@ from ..services.microphone import MicrophoneBusyError, MicrophoneError, Transcri
 from ..services.microphone_commands import MicrophoneCommandRouter
 from ..services.voice_listening import VoiceListeningService
 from ..services.tts import TextToSpeechService
+from ..services.voice_clips import (
+    ClipHeaders, VoiceClipIngestion, fetch_ready_responses, read_wav, next_sequence, reject,
+)
+from ..services.tts_media import TTSMedia
 from .students import get_student_registry
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+voice_clip_ingestion = VoiceClipIngestion()
+
+
+def get_microphone_manager() -> ListeningCoordinator:
+    return microphone_manager
+
+
+@router.get("/api/v1/sessions/{session_key}/voice/capabilities")
+def voice_capabilities(
+    session_key: int,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: DbSession = Depends(get_session),
+):
+    account = get_current_account(credentials, db)
+    session = db.get(Session, session_key)
+    if session is None or session.trainee_id != account.trainee_id:
+        raise HTTPException(status_code=404, detail="session not found")
+    if session.status != "running":
+        raise HTTPException(status_code=409, detail="session is not running")
+    return {"protocol": 1, "next_sequence": next_sequence(db, session_key)}
+
+
+@router.post("/api/v1/sessions/{session_key}/voice/clips")
+async def upload_voice_clip(
+    session_key: int,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: DbSession = Depends(get_session),
+    manager: ListeningCoordinator = Depends(get_microphone_manager),
+):
+    account = get_current_account(credentials, db)
+    session = db.get(Session, session_key)
+    if session is None or session.trainee_id != account.trainee_id:
+        raise HTTPException(status_code=404, detail="session not found")
+    try:
+        context = ClassroomContext.from_selection(
+            session.grade, session.subject, session.session_mode, session.education_level, session.strand
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail="session has no valid classroom context") from error
+    clip = ClipHeaders.parse(request.headers)
+    with voice_clip_ingestion.slot(session_key):
+        data = await read_wav(request)
+        await voice_clip_ingestion.process(db, session_key, account.trainee_id, context, clip, data, manager)
+    return {"status": "processed", "sequence": clip.sequence}
 
 
 def _is_classroom_session(session_id: str) -> bool:
@@ -96,6 +148,16 @@ class MicrophoneStopResponse(BaseModel):
 
 class MicrophoneResponseQueue(BaseModel):
     items: list[MicrophoneStopResponse]
+
+    @field_serializer("items", mode="wrap", when_used="json")
+    def refresh_playback_urls(self, items, serialize):
+        result = serialize(items)
+        media = TTSMedia.from_env()
+        for item in result:
+            for reply in item.get("responses", ()):
+                if url := reply.get("audio_url"):
+                    reply["audio_url"] = media.refresh_queued_url(url)
+        return result
 
 
 class ListeningCoordinator:
@@ -303,6 +365,21 @@ class ListeningCoordinator:
                 return items
             return list(response_queue)[:limit]
 
+    def publish_clip(self, db, receipt, session, clip, transcript, result):
+        if receipt.status in {"ready", "delivered", "complete"} and receipt.response_json:
+            return
+        item = (MicrophoneStopResponse.model_validate(json.loads(receipt.response_json))
+                if receipt.response_json else MicrophoneStopResponse(
+                    transcript=transcript, target=result.target, responses=result.responses
+                ))
+        if session.session_mode == "assessment":
+            add_microphone_events(db, session, clip.first, clip.last, responses=result.responses, queued_at=utc_now())
+        receipt.response_json = json.dumps(item.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
+        receipt.processing_stage = "publishing"
+        receipt.status = "ready"
+        receipt.updated_at = utc_now()
+        db.commit()
+
     def shutdown(self) -> None:
         self.listener.shutdown()
 
@@ -430,19 +507,37 @@ class ListeningCoordinator:
         if isinstance(latency, dict):
             latency[stage] = value
 
-    def drain_assessment_evidence(self, session_id: str, cutoff: float) -> bool:
+    def drain_assessment_evidence(self, session_id: str, cutoff: float, *, db_factory=None) -> bool:
         with self._lifecycle_lock:
             with self._lock:
-                if self._context.session_id != session_id:
-                    return session_id not in self._assessment_evidence_failures
-                self._draining_assessment = session_id
-            if self._listening:
+                context_matches = self._context.session_id == session_id
+                if context_matches:
+                    self._draining_assessment = session_id
+            if context_matches and self._listening:
                 self.listener.seal_capture()
         deadline = time.perf_counter() + 25.0
         while time.perf_counter() < deadline:
             with self._lock:
                 if session_id in self._assessment_evidence_failures:
                     return False
+            if db_factory is not None and session_id.startswith("db:"):
+                try:
+                    database_session_id = int(session_id[3:])
+                    with db_factory() as db:
+                        statuses = db.scalars(
+                            select(VoiceClipReceipt.status).where(
+                                VoiceClipReceipt.session_id == database_session_id
+                            )
+                        ).all()
+                except Exception:
+                    logger.exception("Unable to inspect pending voice clips during assessment drain")
+                    return False
+                if any(status in {"stt_retry", "route_retry", "failed"} for status in statuses):
+                    return False
+                if "processing" in statuses:
+                    time.sleep(0.05)
+                    continue
+            with self._lock:
                 if self._context.session_id != session_id:
                     return True
             if not self.listener.has_pending_assessment_audio(cutoff):
@@ -457,10 +552,6 @@ class ListeningCoordinator:
 
 
 microphone_manager = ListeningCoordinator()
-
-
-def get_microphone_manager() -> ListeningCoordinator:
-    return microphone_manager
 
 
 def get_microphone_router() -> MicrophoneCommandRouter:
@@ -538,7 +629,16 @@ def microphone_responses(
     db: DbSession = Depends(get_session),
 ) -> MicrophoneResponseQueue:
     _classroom_context(session_id, credentials, db)
-    return MicrophoneResponseQueue(items=manager.poll(session_id, limit=limit, drain=drain))
+    items = manager.poll(session_id, limit=limit, drain=drain)
+    if session_id.startswith("db:"):
+        remaining = max(0, limit - len(items))
+        if remaining:
+            try:
+                session_key = int(session_id[3:])
+            except ValueError:
+                raise HTTPException(status_code=422, detail="invalid session id")
+            items.extend(fetch_ready_responses(db, session_key, remaining, drain=drain))
+    return MicrophoneResponseQueue(items=items)
 
 
 @router.post("/microphone/pause")
