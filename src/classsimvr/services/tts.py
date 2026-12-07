@@ -17,6 +17,8 @@ from aiohttp import ClientError
 from edge_tts.exceptions import NoAudioReceived
 from dotenv import load_dotenv
 
+from .tts_media import TTSMedia
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,14 +67,14 @@ class TextToSpeechService:
         *,
         output_dir: Path | None = None,
         public_base_url: str | None = None,
+        media: TTSMedia | None = None,
         voice_by_persona: dict[str, str] | None = None,
         default_voice: str | None = None,
     ) -> None:
         load_dotenv()
-        self.output_dir = output_dir or Path(__file__).resolve().parents[3] / "audio"
-        self.public_base_url = (
-            public_base_url or os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000")
-        ).rstrip("/")
+        self.media = media or TTSMedia.from_env(public_base_url=public_base_url)
+        self.output_dir = output_dir or self.media.output_dir
+        self.public_base_url = self.media.base_url
         self.voice_by_persona = {
             key.strip().lower(): value
             for key, value in (voice_by_persona or DEFAULT_VOICE_BY_PERSONA).items()
@@ -142,7 +144,8 @@ class TextToSpeechService:
             raise ValueError("TTS text must not be blank")
 
         safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", file_stem).strip("_") or "turn"
-        filename = f"{safe_stem}-{uuid.uuid4().hex}.mp3"
+        media_id = uuid.uuid4().hex
+        filename = f"{media_id}.mp3" if self.media.signer else f"{safe_stem}-{media_id}.mp3"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         voice = self._voice_for_persona(persona_id, persona_name, voice)
         started = time.perf_counter()
@@ -170,7 +173,10 @@ class TextToSpeechService:
                     self._cached_phrases.add(filename)
                 self._cache_hits += int(cached)
                 self._last_generation_ms = round((time.perf_counter() - started) * 1000, 2)
-        return f"{self.public_base_url}/audio/{filename}"
+            # A cache hit can return a long-lived acknowledgement file. Renew its
+            # retention age so cleanup cannot remove audio just reissued to a user.
+            os.utime(output_path, None)
+        return self.media.playback_url(filename)
 
     def diagnostics(self) -> dict:
         return {

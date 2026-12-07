@@ -649,6 +649,10 @@ class VoiceListeningService:
                 and self._speech_started_at < cutoff
             )
 
+    def transcribe_clip(self, audio_bytes: bytes, sample_rate: int) -> str:
+        """Transcribe uploaded float32 samples without opening a capture device."""
+        return self._transcriber.transcribe(audio_bytes, sample_rate)
+
     def _transcribe(self, audio_bytes: bytes) -> str:
         transcribe = self._transcriber.transcribe
         try:

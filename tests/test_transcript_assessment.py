@@ -56,6 +56,9 @@ def test_owned_timed_microphone_to_report(database, monkeypatch, teaching_second
     monkeypatch.setattr(routes, "utc_now", lambda: now[0])
     monkeypatch.setattr(assessment, "utc_now", lambda: now[0])
     monkeypatch.setattr(assessment, "SessionLocal", db_factory)
+    # The background assessment route passes its own session factory into the
+    # microphone drain; keep that boundary on the isolated test database too.
+    monkeypatch.setattr(routes, "SessionLocal", db_factory)
     coordinator = ListeningCoordinator()
     coordinator.listener = Mock()
     coordinator.listener.start.return_value = {"state": "listening"}
@@ -340,7 +343,7 @@ def test_early_finish_drains_pre_cutoff_speech_and_reuses_the_same_report(menu_i
             assert (await http.post(path + "/assessment", headers=headers[0])).json()["job_id"] == job_id
             assert len(scheduled) == 1
 
-            def drain(session_id, _cutoff_clock):
+            def drain(session_id, _cutoff_clock, *, db_factory=None):
                 assert session_id == "db:1"
                 with factory() as db:
                     session = db.get(Session, 1)

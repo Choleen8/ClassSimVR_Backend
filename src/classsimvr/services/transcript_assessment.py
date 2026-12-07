@@ -82,6 +82,11 @@ def arm_window(session, delay, duration, notice, now):
 
 def record_events(db, session_id, first, last, *, transcript=None, responses=(), queued_at=None):
     session = lock_session(db, session_id)
+    if add_microphone_events(db, session, first, last, transcript=transcript, responses=responses, queued_at=queued_at):
+        db.commit()
+
+
+def add_microphone_events(db, session, first, last, *, transcript=None, responses=(), queued_at=None):
     if (session is None or session.session_mode != "assessment" or session.status not in {"running", "ending"}
             or session.assessment_status != "gradable" or session.assessment_started_at is None):
         return
@@ -90,7 +95,7 @@ def record_events(db, session_id, first, last, *, transcript=None, responses=(),
         return
     offsets = {"t_offset_s": (first - start).total_seconds(), "t_end_offset_s": (last - start).total_seconds()}
     if transcript:
-        db.add(Turn(session_id=session_id, source=TEACHER_SOURCE, teacher_text=transcript, **offsets))
+        db.add(Turn(session_id=session.session_id, source=TEACHER_SOURCE, teacher_text=transcript, **offsets))
     if queued_at is not None:
         if not last <= queued_at < end:
             return
@@ -100,10 +105,10 @@ def record_events(db, session_id, first, last, *, transcript=None, responses=(),
         if not reply.dialogue and reply.action == "NONE":
             continue
         db.add(Turn(
-            session_id=session_id, source=STUDENT_SOURCE, student_actor_tag=reply.persona_id,
+            session_id=session.session_id, source=STUDENT_SOURCE, student_actor_tag=reply.persona_id,
             learner_text=reply.dialogue or None, action=reply.action, emotion=reply.emotion, **offsets,
         ))
-    db.commit()
+    return True
 
 
 def record_microphone_events(session_id, first, last, *, queued_at=None, **event):

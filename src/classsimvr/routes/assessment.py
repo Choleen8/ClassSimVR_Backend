@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
 
-from ..database import get_session
+from ..database import SessionLocal, get_session
 from ..models import AssessmentJob, Report, Session
 from ..services.auth import bearer_scheme, get_current_account
 from ..services.assessment import AssessmentService, AssessmentStateError
@@ -123,7 +123,9 @@ def queue_transcript_job(session, db, tasks, *, finish_early=False):
     cutoff_clock = time.perf_counter() + (cutoff - utc_now()).total_seconds()
     tasks.add_task(
         run_job, job.job_id, session_id, now,
-        lambda: get_microphone_manager().drain_assessment_evidence(f"db:{session_id}", cutoff_clock),
+        lambda: get_microphone_manager().drain_assessment_evidence(
+            f"db:{session_id}", cutoff_clock, db_factory=SessionLocal
+        ),
     )
     return job
 
