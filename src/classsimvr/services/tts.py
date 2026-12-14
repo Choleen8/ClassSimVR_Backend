@@ -104,10 +104,18 @@ class TextToSpeechService:
             (persona_id or "").strip().lower(), self.default_voice
         )
 
-    async def _save_audio(self, text: str, voice: str, path: Path) -> None:
+    async def _save_audio(self, text: str, voice: str, path: Path, speaking_rate: float = 1.0) -> None:
         for attempt in range(2):
             try:
-                communicator = edge_tts.Communicate(text, voice)
+                if speaking_rate == 1.0:
+                    communicator = edge_tts.Communicate(text, voice)
+                else:
+                    rate_percent = round((speaking_rate - 1.0) * 100)
+                    communicator = edge_tts.Communicate(
+                        text,
+                        voice,
+                        rate=f"{rate_percent:+d}%",
+                    )
                 await communicator.save(str(path))
                 return
             except (NoAudioReceived, ClientError, TimeoutError) as error:
@@ -139,6 +147,7 @@ class TextToSpeechService:
         persona_id: str | None = None,
         persona_name: str | None = None,
         voice: str | None = None,
+        speaking_rate: float = 1.0,
     ) -> str:
         if not text.strip():
             raise ValueError("TTS text must not be blank")
@@ -148,6 +157,7 @@ class TextToSpeechService:
         filename = f"{media_id}.mp3" if self.media.signer else f"{safe_stem}-{media_id}.mp3"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         voice = self._voice_for_persona(persona_id, persona_name, voice)
+        speaking_rate = min(max(float(speaking_rate), 0.25), 2.0)
         started = time.perf_counter()
         cacheable = text.strip() in self._CACHEABLE_TEXTS
         render_lock = nullcontext()
@@ -162,7 +172,7 @@ class TextToSpeechService:
             if not cached:
                 temporary = output_path.with_suffix(f".{uuid.uuid4().hex}.part")
                 try:
-                    self._run_async(self._save_audio(text, voice, temporary))
+                    self._run_async(self._save_audio(text, voice, temporary, speaking_rate))
                     if temporary.stat().st_size == 0:
                         raise ValueError("Edge TTS returned empty audio")
                     temporary.replace(output_path)

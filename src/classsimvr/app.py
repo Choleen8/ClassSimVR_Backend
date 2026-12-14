@@ -13,6 +13,7 @@ from .routes.students import router as student_registry_router
 from .routes.websocket import router as websocket_router
 from .routes.curriculum import router as curriculum_router
 from .routes.tts_media import install_tts_media
+from .routes.tts import router as tts_router
 from .services.tts_media import TTSMedia
 
 app = FastAPI(title="ClassSim VR API")
@@ -29,6 +30,7 @@ app.include_router(microphone_router)
 app.include_router(student_registry_router)
 app.include_router(websocket_router)
 app.include_router(curriculum_router)
+app.include_router(tts_router)
 app.include_router(oauth_router)
 
 
