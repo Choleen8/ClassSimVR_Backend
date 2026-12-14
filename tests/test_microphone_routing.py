@@ -909,6 +909,20 @@ def test_name_only_student_call_gets_spoken_acknowledgement():
     assert response.audio_url is not None
 
 
+def test_split_name_then_posture_command_uses_pending_student_address():
+    router = MicrophoneCommandRouter(behavior=BehaviorService(client=object()), tts=FakeTTS())
+
+    addressed = router.handle("Francis Reyes.", session_id="split-command")
+    assert addressed.responses[0].persona_id == "francis-reyes"
+    assert addressed.responses[0].action == "NONE"
+
+    command = router.handle("Stand up.", session_id="split-command")
+    assert command.target == "francis-reyes"
+    assert [(response.persona_id, response.action) for response in command.responses] == [
+        ("francis-reyes", "STAND")
+    ]
+
+
 def test_incidental_student_name_is_not_routed_as_a_direct_address():
     behavior = FakeBehavior()
     router = MicrophoneCommandRouter(behavior=behavior, tts=FakeTTS())
