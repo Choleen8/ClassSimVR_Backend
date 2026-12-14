@@ -172,7 +172,10 @@ class TextToSpeechService:
             if not cached:
                 temporary = output_path.with_suffix(f".{uuid.uuid4().hex}.part")
                 try:
-                    self._run_async(self._save_audio(text, voice, temporary, speaking_rate))
+                    if speaking_rate == 1.0:
+                        self._run_async(self._save_audio(text, voice, temporary))
+                    else:
+                        self._run_async(self._save_audio(text, voice, temporary, speaking_rate))
                     if temporary.stat().st_size == 0:
                         raise ValueError("Edge TTS returned empty audio")
                     temporary.replace(output_path)
