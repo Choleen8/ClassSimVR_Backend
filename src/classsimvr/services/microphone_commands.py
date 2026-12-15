@@ -24,6 +24,8 @@ _ADDRESS_STOP_WORDS = {
     "you", "ka", "mo", "kayo", "pwede", "puwede", "ng", "ngayon", "than", "down",
 }
 
+_PENDING_ADDRESS_TTL_SECONDS = 8.0
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -46,6 +48,10 @@ class MicrophoneCommandRouter:
         self.behavior = behavior
         self.tts = tts
         self.registry = registry or StudentRegistry(tuple(students or DEFAULT_STUDENTS))
+        # Speech-to-text can split "Francis Reyes, stand up" into two clips:
+        # a name-only address followed by the posture command. Keep that
+        # address briefly so the second clip still has an unambiguous target.
+        self._pending_addresses: dict[str, tuple[StudentRoute, float]] = {}
         self._last_latency_ms = {
             "command_recognition": None,
             "student_name_detection": None,
@@ -108,11 +114,30 @@ class MicrophoneCommandRouter:
         )
         if not target_students and (resolution.ambiguous or resolution.profile is not None):
             return CommandResult(target="classroom" if lifecycle_responses else "none", responses=lifecycle_responses)
+        classroom_wide = self._is_classroom_wide(transcript)
+        if not target_students and intent.action != "NONE" and not classroom_wide:
+            pending = self._pending_addresses.get(session_id)
+            if pending is not None:
+                student, saved_at = pending
+                if time.monotonic() - saved_at <= _PENDING_ADDRESS_TTL_SECONDS:
+                    target_students = [student]
+                    self._pending_addresses.pop(session_id, None)
+                    logger.info(
+                        "Applied pending student address student=%s action=%s session=%s",
+                        student.student_id,
+                        intent.action,
+                        session_id,
+                    )
+                else:
+                    self._pending_addresses.pop(session_id, None)
         previous_question = self.registry.get_classroom_question(session_id) if intent.answer_previous else ""
         if intent.speak and not intent.answer_previous:
             self.registry.record_classroom_question(session_id, transcript)
         responses: list[BehaviorResponse] = list(lifecycle_responses)
-        classroom_wide = self._is_classroom_wide(transcript)
+        if classroom_wide:
+            self._pending_addresses.pop(session_id, None)
+        if len(target_students) == 1 and self._is_name_only_address(transcript, target_students[0]):
+            self._pending_addresses[session_id] = (target_students[0], time.monotonic())
         if not target_students:
             if intent.speak:
                 responses.extend(self._lower_hand_responses(

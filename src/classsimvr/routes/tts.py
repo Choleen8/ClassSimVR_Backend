@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from ..services.auth import get_current_account
@@ -60,3 +61,29 @@ def synthesize_tts(
             detail="TTS synthesis is temporarily unavailable",
         ) from error
     return TtsSynthesizeResponse(audio_url=audio_url)
+
+
+@router.post("/tts/stream", response_class=StreamingResponse)
+async def stream_tts(
+    body: TtsSynthesizeRequest,
+    _account=Depends(get_current_account),
+    tts: TextToSpeechService = Depends(get_tts_service),
+) -> StreamingResponse:
+    """Stream MP3 data as it is produced; no temporary media URL is created."""
+    if body.text_type == "ssml":
+        # TtsSynthesizeRequest currently rejects SSML, but keep this guard if
+        # the request model gains another construction path later.
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="SSML is not supported")
+
+    return StreamingResponse(
+        tts.stream_audio(
+            body.text or "",
+            persona_id=body.character_id,
+            speaking_rate=body.speaking_rate,
+        ),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-TTS-Streaming": "edge-mp3",
+        },
+    )
