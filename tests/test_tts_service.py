@@ -77,6 +77,16 @@ def test_tts_service_streams_audio_chunks_without_writing_a_file(tmp_path: Path,
     assert FakeCommunicate.calls == [("Hello, teacher.", "fil-PH-BlessicaNeural")]
 
 
+def test_tts_service_issues_persona_stream_url_without_rendering(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", "stream-url-test-secret-that-is-long-enough-32")
+    service = TextToSpeechService(output_dir=tmp_path, public_base_url="https://classroom.example")
+
+    url = service.stream_url("  Hello, teacher.  ", persona_id=" maria-sandoval ", speaking_rate=9.0)
+
+    assert url.startswith("https://classroom.example/tts/stream/")
+    assert not list(tmp_path.iterdir())
+
+
 def test_new_students_use_distinct_voices_with_ready_audio_files(tmp_path, monkeypatch):
     FakeCommunicate.calls.clear()
     service = TextToSpeechService(output_dir=tmp_path)

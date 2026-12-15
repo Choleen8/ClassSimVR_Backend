@@ -238,6 +238,12 @@ class TextToSpeechService:
         return self.media.playback_url(filename)
 
     def stream_url(self, text: str, *, persona_id: str, speaking_rate: float = 1.0) -> str:
+        if not text.strip():
+            raise ValueError("TTS text must not be blank")
+        persona_id = persona_id.strip()
+        if not persona_id:
+            raise ValueError("TTS stream URL requires a persona_id")
+        speaking_rate = min(max(float(speaking_rate), 0.25), 2.0)
         token = TTSStreamToken.from_env().issue(
             character_id=persona_id,
             text=text,
