@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from ..services.auth import get_current_account
 from ..services.tts import TextToSpeechService
+from ..services.tts_stream import TTSStreamToken
 
 router = APIRouter()
 
@@ -36,6 +37,10 @@ class TtsSynthesizeRequest(BaseModel):
 
 class TtsSynthesizeResponse(BaseModel):
     audio_url: str
+
+
+class TtsStreamResponse(BaseModel):
+    stream_url: str
 
 
 def get_tts_service() -> TextToSpeechService:
@@ -86,4 +91,37 @@ async def stream_tts(
             "Cache-Control": "no-store",
             "X-TTS-Streaming": "edge-mp3",
         },
+    )
+
+
+@router.post("/tts/stream-url", response_model=TtsStreamResponse)
+def create_tts_stream_url(
+    body: TtsSynthesizeRequest,
+    _account=Depends(get_current_account),
+    tts: TextToSpeechService = Depends(get_tts_service),
+) -> TtsStreamResponse:
+    token = TTSStreamToken.from_env().issue(
+        character_id=body.character_id,
+        text=body.text or "",
+        speaking_rate=body.speaking_rate,
+    )
+    return TtsStreamResponse(stream_url=f"{tts.media.base_url}/tts/stream/{token}")
+
+
+@router.get("/tts/stream/{token}", response_class=StreamingResponse)
+async def play_tts_stream(
+    token: str,
+    tts: TextToSpeechService = Depends(get_tts_service),
+) -> StreamingResponse:
+    claims = TTSStreamToken.from_env().read(token)
+    if claims is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="TTS stream expired or invalid")
+    return StreamingResponse(
+        tts.stream_audio(
+            str(claims["text"]),
+            persona_id=str(claims["character_id"]),
+            speaking_rate=float(claims.get("speaking_rate", 1.0)),
+        ),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store", "X-TTS-Streaming": "edge-mp3"},
     )
