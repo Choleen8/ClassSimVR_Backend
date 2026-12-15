@@ -99,7 +99,10 @@ def _attach_audio(
     if not reply.speak or not reply.dialogue:
         return reply.model_copy(update={"audio_url": None})
     try:
-        audio_url = tts.synthesize(
+        audio_url = tts.stream_url(
+            reply.dialogue,
+            persona_id=persona_id,
+        ) if hasattr(type(tts), "stream_url") else tts.synthesize(
             reply.dialogue,
             f"{session_id}-{persona_id}",
             persona_id=persona_id,
