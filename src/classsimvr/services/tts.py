@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import edge_tts
@@ -126,6 +127,50 @@ class TextToSpeechService:
                 )
                 if attempt == 1:
                     raise
+
+    async def stream_audio(
+        self,
+        text: str,
+        *,
+        persona_id: str | None = None,
+        persona_name: str | None = None,
+        voice: str | None = None,
+        speaking_rate: float = 1.0,
+    ) -> AsyncIterator[bytes]:
+        """Yield MP3 frames from Edge TTS without creating a persistent file."""
+        if not text.strip():
+            raise ValueError("TTS text must not be blank")
+
+        selected_voice = self._voice_for_persona(persona_id, persona_name, voice)
+        selected_rate = min(max(float(speaking_rate), 0.25), 2.0)
+        if selected_rate == 1.0:
+            communicator = edge_tts.Communicate(text, selected_voice)
+        else:
+            rate_percent = round((selected_rate - 1.0) * 100)
+            communicator = edge_tts.Communicate(
+                text,
+                selected_voice,
+                rate=f"{rate_percent:+d}%",
+            )
+
+        logger.info(
+            "Starting streaming TTS voice=%s speaking_rate=%.2f text_length=%d",
+            selected_voice,
+            selected_rate,
+            len(text),
+        )
+        audio_bytes = 0
+        async for message in communicator.stream():
+            if message.get("type") != "audio":
+                continue
+            data = message.get("data", b"")
+            if not data:
+                continue
+            audio_bytes += len(data)
+            yield data
+        if audio_bytes == 0:
+            raise ValueError("Edge TTS returned empty audio stream")
+        logger.info("Streaming TTS completed voice=%s bytes=%d", selected_voice, audio_bytes)
 
     @staticmethod
     def _run_async(coroutine) -> None:

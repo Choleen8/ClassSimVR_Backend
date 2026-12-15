@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 
 from classsimvr.services import tts as tts_module
 from classsimvr.services.tts import TextToSpeechService
@@ -14,6 +15,11 @@ class FakeCommunicate:
 
     async def save(self, output_path: str):
         Path(output_path).write_bytes(b"fake-mp3")
+
+    async def stream(self):
+        yield {"type": "WordBoundary", "offset": 0}
+        yield {"type": "audio", "data": b"fake-"}
+        yield {"type": "audio", "data": b"mp3"}
 
 
 def fake_run_async(coroutine):
@@ -54,6 +60,21 @@ def test_tts_service_writes_unique_audio_file_and_maps_persona_voices(
         ("Hello, teacher.", "fil-PH-BlessicaNeural"),
         ("Hello again.", "fil-PH-AngeloNeural"),
     ]
+
+
+def test_tts_service_streams_audio_chunks_without_writing_a_file(tmp_path: Path, monkeypatch):
+    FakeCommunicate.calls.clear()
+    monkeypatch.setattr(tts_module.edge_tts, "Communicate", FakeCommunicate)
+    service = TextToSpeechService(output_dir=tmp_path)
+
+    async def collect():
+        return [chunk async for chunk in service.stream_audio(
+            "Hello, teacher.", persona_id="maria-sandoval"
+        )]
+
+    assert asyncio.run(collect()) == [b"fake-", b"mp3"]
+    assert not list(tmp_path.iterdir())
+    assert FakeCommunicate.calls == [("Hello, teacher.", "fil-PH-BlessicaNeural")]
 
 
 def test_new_students_use_distinct_voices_with_ready_audio_files(tmp_path, monkeypatch):
