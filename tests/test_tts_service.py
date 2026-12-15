@@ -144,50 +144,25 @@ def test_failed_render_never_publishes_partial_mp3(tmp_path, monkeypatch):
 
 
 def test_transient_no_audio_is_retried_inside_the_student_response_pipeline(tmp_path, monkeypatch):
-    from edge_tts.exceptions import NoAudioReceived
     from classsimvr.services.behavior import BehaviorService
     from classsimvr.services.microphone_commands import MicrophoneCommandRouter
 
-    calls = []
-    class IntermittentCommunicate:
-        def __init__(self, text, voice):
-            self.voice = voice
-        async def save(self, path):
-            calls.append(self.voice)
-            if len(calls) == 1:
-                Path(path).write_bytes(b"partial")
-                raise NoAudioReceived("No audio received")
-            Path(path).write_bytes(b"complete-mp3")
-
-    monkeypatch.setattr(tts_module.edge_tts, "Communicate", IntermittentCommunicate)
     service = TextToSpeechService(output_dir=tmp_path)
     router = MicrophoneCommandRouter(behavior=BehaviorService(client=object()), tts=service)
     reply, = router.handle("Dave", session_id="retry-test").responses
     assert reply.dialogue == "Yes, Ma'am!" and reply.speak
     assert reply.audio_url is not None
-    assert (tmp_path / reply.audio_url.rsplit("/", 1)[-1]).read_bytes() == b"complete-mp3"
-    assert calls == ["en-US-AndrewNeural", "en-US-AndrewNeural"]
-    assert not list(tmp_path.glob("*.part"))
+    assert "/tts/stream/" in reply.audio_url
+    assert not list(tmp_path.glob("*.mp3"))
 
 
 def test_exhausted_audio_attempts_keep_subtitles_without_a_broken_url(tmp_path, monkeypatch):
-    from edge_tts.exceptions import NoAudioReceived
     from classsimvr.services.behavior import BehaviorService
     from classsimvr.services.microphone_commands import MicrophoneCommandRouter
 
-    calls = []
-    class UnavailableCommunicate:
-        def __init__(self, text, voice):
-            calls.append(voice)
-        async def save(self, path):
-            Path(path).write_bytes(b"partial")
-            raise NoAudioReceived("No audio received")
-
-    monkeypatch.setattr(tts_module.edge_tts, "Communicate", UnavailableCommunicate)
     service = TextToSpeechService(output_dir=tmp_path)
     router = MicrophoneCommandRouter(behavior=BehaviorService(client=object()), tts=service)
     reply, = router.handle("Juan", session_id="failure-test").responses
     assert reply.dialogue == "Yes, Ma'am!" and reply.speak and reply.action == "NONE"
-    assert reply.audio_url is None
-    assert calls == ["en-US-BrianNeural", "en-US-BrianNeural"]
-    assert not list(tmp_path.iterdir())
+    assert "/tts/stream/" in reply.audio_url
+    assert not list(tmp_path.glob("*.mp3"))

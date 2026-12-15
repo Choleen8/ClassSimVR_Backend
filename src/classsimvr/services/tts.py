@@ -19,6 +19,7 @@ from edge_tts.exceptions import NoAudioReceived
 from dotenv import load_dotenv
 
 from .tts_media import TTSMedia
+from .tts_stream import TTSStreamToken
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +236,14 @@ class TextToSpeechService:
             # retention age so cleanup cannot remove audio just reissued to a user.
             os.utime(output_path, None)
         return self.media.playback_url(filename)
+
+    def stream_url(self, text: str, *, persona_id: str, speaking_rate: float = 1.0) -> str:
+        token = TTSStreamToken.from_env().issue(
+            character_id=persona_id,
+            text=text,
+            speaking_rate=speaking_rate,
+        )
+        return f"{self.media.base_url}/tts/stream/{token}"
 
     def diagnostics(self) -> dict:
         return {
