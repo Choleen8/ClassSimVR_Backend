@@ -256,11 +256,10 @@ class MicrophoneCommandRouter:
             if reply.speak and reply.dialogue:
                 tts_started = time.perf_counter()
                 try:
+                    # Unreal selects its media player from the .mp3 extension. Stream
+                    # URLs fall back to a player that outputs silence for short replies.
                     reply = reply.model_copy(update={
-                        "audio_url": self.tts.stream_url(
-                            reply.dialogue,
-                            persona_id=student.student_id,
-                        ) if hasattr(type(self.tts), "stream_url") else self.tts.synthesize(
+                        "audio_url": self.tts.synthesize(
                             reply.dialogue,
                             f"{session_id}-{student.student_id}",
                             persona_id=student.student_id,
