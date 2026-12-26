@@ -16,6 +16,7 @@ class BehaviorRequest(BaseModel):
     # Microphone routing metadata. Keep the original transcript and HTTP schema intact.
     _address_aliases: tuple[str, ...] | None = PrivateAttr(default=None)
     _previous_question: str = PrivateAttr(default="")
+    _lesson_notes: str = PrivateAttr(default="")
     session_id: str = Field(min_length=1, max_length=128)
     persona_id: str = Field(min_length=1, max_length=128)
     persona_name: str = Field(min_length=1, max_length=120)
