@@ -36,6 +36,28 @@ def cloud(tmp_path, monkeypatch):
     return service, TestClient(app), public
 
 
+def test_cloud_microphone_reply_uses_ready_mp3_in_the_students_registered_voice(cloud, monkeypatch):
+    from classsimvr.services.behavior import BehaviorService
+    from classsimvr.services.microphone_commands import MicrophoneCommandRouter
+
+    service, client, _ = cloud
+    voices = []
+
+    async def render(text, voice, path):
+        voices.append(voice)
+        path.write_bytes(b"ethan-mp3")
+
+    monkeypatch.setattr(service, "_save_audio", render)
+    router = MicrophoneCommandRouter(behavior=BehaviorService(client=object()), tts=service)
+    reply, = router.handle("Ethan, please stand up.", session_id="db:12").responses
+
+    assert (reply.persona_id, reply.action, reply.speak) == ("ethan-luna", "STAND", True)
+    assert reply.audio_url.startswith("https://classroom.example/api/v1/media/tts/")
+    assert reply.audio_url.endswith(".mp3")
+    assert client.get(reply.audio_url).content == b"ethan-mp3"
+    assert voices == ["fil-PH-AngeloNeural"]
+
+
 @pytest.mark.parametrize("dialogue", ["Private classroom reply", "Yes, Ma'am!"])
 def test_cloud_media_supports_headerless_playback_and_denies_unsigned_audio(cloud, dialogue):
     service, client, public = cloud
