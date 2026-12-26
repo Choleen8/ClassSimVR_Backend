@@ -36,6 +36,7 @@ class ClipHeaders:
     sequence: int
     first: datetime
     last: datetime
+    lecture: bool = False
 
     @classmethod
     def parse(cls, headers):
@@ -52,7 +53,8 @@ class ClipHeaders:
             if not sequence.isascii() or not sequence.isdecimal() or not 1 <= int(sequence) < 2**31:
                 raise ValueError
             return cls(str(UUID(normalized["x-request-id"])), int(sequence),
-                       timestamp("x-capture-started-at"), timestamp("x-capture-ended-at"))
+                       timestamp("x-capture-started-at"), timestamp("x-capture-ended-at"),
+                       normalized.get("x-clip-mode", "").strip().lower() == "lecture")
         except (ValueError, KeyError, OverflowError) as error:
             raise reject(422, "invalid_clip_headers") from error
 
@@ -202,6 +204,7 @@ class VoiceClipIngestion:
                 self._active = None
 
     async def process(self, db, key, owner, context, clip, data, manager):
+        """Process one clip and return its transcript."""
         session = lock_session(db, key)
         if session is None or session.trainee_id != owner:
             raise reject(404, "session_not_found")
@@ -234,7 +237,7 @@ class VoiceClipIngestion:
         ):
             raise reject(409, "session_not_running")
         if is_finished_receipt:
-            return
+            return receipt.transcript or ""
         if receipt is None:
             receipt = VoiceClipReceipt(session_id=key, sequence=clip.sequence, request_id=clip.request_id,
                                        fingerprint=fingerprint, status="processing",
@@ -253,9 +256,16 @@ class VoiceClipIngestion:
         try:
             if receipt.processing_stage == "transcription":
                 audio = (samples.astype(np.float32) / 32768).tobytes()
-                receipt.transcript = (await asyncio.to_thread(
-                    manager.listener.transcribe_clip, audio, RATE
-                )).strip()
+                try:
+                    receipt.transcript = (await asyncio.to_thread(
+                        manager.listener.transcribe_clip, audio, RATE
+                    )).strip()
+                except Exception as error:
+                    if not clip.lecture:
+                        raise
+                    # Finish the clip as "not saved": retrying would end the teacher's microphone session.
+                    logger.warning("Lecture clip transcription failed (%s)", type(error).__name__)
+                    receipt.transcript = ""
                 receipt.processing_stage = "routing"
                 receipt.updated_at = utc_now()
                 failure_status = "route_retry"
@@ -271,7 +281,12 @@ class VoiceClipIngestion:
             if session is None or session.trainee_id != owner:
                 raise reject(404, "session_not_found")
             if receipt.processing_stage == "routing":
-                if transcript and self._can_route(session, clip, assessment):
+                if clip.lecture:
+                    # Students only listen: no name matching, command, AI reply or audio.
+                    if self._can_route(session, clip, assessment):
+                        manager.router.record_lecture(f"db:{key}", transcript)
+                    result = SimpleNamespace(target="none", responses=[])
+                elif transcript and self._can_route(session, clip, assessment):
                     result = await asyncio.to_thread(
                         manager.router.handle, transcript, session_id=f"db:{key}", classroom_context=context,
                         selected_grade_level=context.grade,
@@ -312,6 +327,7 @@ class VoiceClipIngestion:
                 logger.exception("Unable to persist voice clip retry state")
             logger.warning("Voice clip processing failed (%s)", type(error).__name__)
             raise reject(503, "voice_processing_failed") from error
+        return transcript
 
     @staticmethod
     def _can_route(session, clip, assessment):

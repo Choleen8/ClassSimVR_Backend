@@ -79,8 +79,13 @@ async def upload_voice_clip(
     clip = ClipHeaders.parse(request.headers)
     with voice_clip_ingestion.slot(session_key):
         data = await read_wav(request)
-        await voice_clip_ingestion.process(db, session_key, account.trainee_id, context, clip, data, manager)
-    return {"status": "processed", "sequence": clip.sequence}
+        transcript = await voice_clip_ingestion.process(
+            db, session_key, account.trainee_id, context, clip, data, manager
+        )
+    result = {"status": "processed", "sequence": clip.sequence}
+    if clip.lecture:
+        result["lesson_saved"] = manager.router.is_in_lesson(f"db:{session_key}", transcript)
+    return result
 
 
 def _is_classroom_session(session_id: str) -> bool:
