@@ -206,6 +206,10 @@ _CONVERSATIONAL_PATTERNS = (
     r"\b(?:hello|hi|good morning|good afternoon|kumusta|kamusta|magandang umaga|magandang hapon)\b",
 )
 
+_UNDERSTANDING_CHECK = re.compile(
+    r"\b(?:understand|understood|naintindihan|naiintindihan|naunawaan|nauunawaan|nakuha (?:mo|nyo|ninyo))\b"
+)
+
 _BEYOND_SCHOOL_TOPIC_PATTERNS = (
     r"\bquantum(?:\s+field)?\s+(?:physics|theory|mechanics)\b",
     r"\bquantum field theory\b",
@@ -270,6 +274,14 @@ def command_body(utterance: str, aliases: tuple[str, ...]) -> str:
 def classify_teacher_input(trainee_input: str, aliases: tuple[str, ...] | None = None) -> TeacherIntent:
     """Classify animation intent without relying on punctuation from speech-to-text."""
     text = command_body(trainee_input, _DEFAULT_ADDRESSES if aliases is None else aliases)
+    # "Maria, did you understand the lesson?" needs an answer. Whole-class wording is left
+    # alone so it cannot start one AI reply per student.
+    normalized = _normalize_teacher_text(trainee_input)
+    checks_understanding = (
+        text != normalized
+        and not any(normalized.startswith(f"{group} ") or normalized.endswith(f" {group}") for group in _GROUP_ADDRESSES)
+        and _UNDERSTANDING_CHECK.search(text) is not None
+    )
     action = "NONE"
     for candidate, pattern in _DIRECT_COMMANDS:
         match = pattern.fullmatch(text)
@@ -288,7 +300,7 @@ def classify_teacher_input(trainee_input: str, aliases: tuple[str, ...] | None =
         for pattern in _QUESTION_PATTERNS
         if pattern != r"\?" and pattern != r"\b(is|are|does|do|can|will|should)\b"
     ) or bool(re.search(r"\b(is|are|does|do)\b", text))
-    asks_for_answer = asks_for_answer or any(
+    asks_for_answer = asks_for_answer or checks_understanding or any(
         re.search(pattern, text) for pattern in _ACADEMIC_IMPERATIVE_PATTERNS
     )
     asks_for_answer = asks_for_answer or any(

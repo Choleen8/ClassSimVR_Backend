@@ -303,6 +303,15 @@ class MicrophoneCommandRouter:
         target = "classroom" if len(target_students) > 1 else target_students[0].student_id
         return CommandResult(target=target, responses=responses)
 
+    def record_lecture(self, session_id: str, transcript: str) -> None:
+        """Remember lecture speech without routing it to any student."""
+        if self._lesson_memory_enabled:
+            self.registry.record_lesson_note(session_id, transcript)
+
+    def is_in_lesson(self, session_id: str, transcript: str) -> bool:
+        text = " ".join(transcript.split())
+        return bool(text) and text in self.registry.get_lesson_notes(session_id)
+
     def _handle_classroom_invitation(
         self, session_id: str, *, invitation_text: str = "", classroom_context: ClassroomContext | None = None
     ) -> CommandResult:
