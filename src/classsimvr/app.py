@@ -1,3 +1,6 @@
+import os
+from threading import Thread
+
 from fastapi import FastAPI
 
 from .routes.behavior import router as behavior_router
@@ -32,6 +35,13 @@ app.include_router(websocket_router)
 app.include_router(curriculum_router)
 app.include_router(tts_router)
 app.include_router(oauth_router)
+
+
+@app.on_event("startup")
+def warm_up_transcriber() -> None:
+    """Load Whisper before the first classroom clip without delaying server readiness."""
+    if os.getenv("WHISPER_WARMUP", "false").strip().casefold() == "true":
+        Thread(target=microphone_manager.listener.warmup_transcriber, name="whisper-warmup", daemon=True).start()
 
 
 @app.on_event("shutdown")

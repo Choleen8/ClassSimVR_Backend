@@ -649,6 +649,13 @@ class VoiceListeningService:
                 and self._speech_started_at < cutoff
             )
 
+    def warmup_transcriber(self) -> None:
+        """Load the speech model without opening a capture device; a clip can still load it later."""
+        try:
+            self._transcriber.warmup()
+        except Exception:
+            logger.exception("Whisper warmup failed; the first clip will retry loading the model")
+
     def transcribe_clip(self, audio_bytes: bytes, sample_rate: int) -> str:
         """Transcribe uploaded float32 samples without opening a capture device."""
         return self._transcriber.transcribe(audio_bytes, sample_rate)
