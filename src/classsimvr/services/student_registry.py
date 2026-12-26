@@ -371,6 +371,7 @@ class StudentRegistry:
 
     _CONVERSATION_HISTORY_LIMIT = 12
     HAND_RAISE_TIMEOUT_SECONDS = 10.0
+    LESSON_NOTES_MAX_CHARS = 3000
 
     def __init__(self, profiles: tuple[StudentProfile, ...] = ()) -> None:
         self._lock = RLock()
@@ -378,6 +379,7 @@ class StudentRegistry:
         self._aliases: dict[str, str] = {}
         self._states: dict[str, dict[str, StudentSessionState]] = {}
         self._classroom_questions: dict[str, str] = {}
+        self._lesson_notes: dict[str, str] = {}
         self._selected_grade_levels: dict[str, str] = {}
         self._volunteer_rounds: dict[str, int] = {}
         for profile in profiles:
@@ -583,6 +585,7 @@ class StudentRegistry:
         with self._lock:
             if not student_id:
                 self._classroom_questions.pop(str(session_id), None)
+                self._lesson_notes.pop(str(session_id), None)
                 self._volunteer_rounds.pop(str(session_id), None)
             session_states = self._states.get(str(session_id))
             if not session_states:
@@ -610,6 +613,22 @@ class StudentRegistry:
     def get_classroom_question(self, session_id: str) -> str:
         with self._lock:
             return self._classroom_questions.get(str(session_id), "")
+
+    def record_lesson_note(self, session_id: str, text: str) -> None:
+        """Append what the teacher told the whole class, dropping the oldest text first."""
+        text = " ".join(text.split())
+        if len(text.split()) < 3:  # Skip fillers such as "Huh?" and "Thank you."
+            return
+        with self._lock:
+            notes = f"{self._lesson_notes.get(str(session_id), '')}\n{text}".strip()
+            if len(notes) > self.LESSON_NOTES_MAX_CHARS:
+                # Cut at a word boundary so the kept text never starts mid-word.
+                notes = notes[-self.LESSON_NOTES_MAX_CHARS :].split(maxsplit=1)[-1]
+            self._lesson_notes[str(session_id)] = notes
+
+    def get_lesson_notes(self, session_id: str) -> str:
+        with self._lock:
+            return self._lesson_notes.get(str(session_id), "")
 
     def next_volunteer_round(self, session_id: str) -> int:
         with self._lock:

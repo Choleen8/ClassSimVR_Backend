@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -52,6 +53,9 @@ class MicrophoneCommandRouter:
         # a name-only address followed by the posture command. Keep that
         # address briefly so the second clip still has an unambiguous target.
         self._pending_addresses: dict[str, tuple[StudentRoute, float]] = {}
+        self._lesson_memory_enabled = (
+            os.getenv("LESSON_MEMORY_ENABLED", "false").strip().casefold() == "true"
+        )
         self._last_latency_ms = {
             "command_recognition": None,
             "student_name_detection": None,
@@ -109,6 +113,8 @@ class MicrophoneCommandRouter:
             )
             return result
         target_students = self._targets(transcript, resolution)
+        if self._lesson_memory_enabled and not target_students and intent.action == "NONE":
+            self.registry.record_lesson_note(session_id, transcript)
         self._last_latency_ms["student_routing"] = round(
             (time.perf_counter() - routing_started) * 1000, 2
         )
@@ -198,6 +204,8 @@ class MicrophoneCommandRouter:
             )
             request._address_aliases = resolution.matched_aliases
             request._previous_question = previous_question
+            if self._lesson_memory_enabled:
+                request._lesson_notes = self.registry.get_lesson_notes(session_id)
             if previous_question:
                 request.session_summary = f"Previous classroom question: {previous_question}\n{request.session_summary}"[:12000]
             reply = self.behavior.generate_reply(request)
